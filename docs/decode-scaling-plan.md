@@ -103,3 +103,69 @@ permanently. Use per-boot env overrides and restore defaults after.
 Unset `TF_DS_DECODE_TURN_ALL` and leave `ROUND_ROWS` empty/16 (previous behavior), or restore
 image `tensorfold-dsv41:exl3-tp2-666200ce7376`. Do not delete old images, models, Engram
 shards, checkpoints, caches, or `runs/` evidence.
+
+## Results — 2026-12-20 (Spark head, branch image `b53b8e4c66db`)
+
+Tested on branch `perf/ds41-decode-scaling` (`b4cde22` + `028272b` recipe-test fix), patch
+`zig/patches/0091-dsv41-decode-scaling.patch` plus `ROUND_ROWS` 16..48 in `start.sh`/`scripts/config.sh`,
+image `tensorfold-dsv41:exl3-tp2-b53b8e4c66db` (`tf.patches=b53b8e4c66db`, engine `fbbc971`, kit
+`abe07c7d`). Fresh patch apply and host `zig build test --summary all`: 23/23 steps, 652/652 tests
+passed. Recipe tests: `scripts/test_round_rows.py` initially failed because the branch widened
+`ROUND_ROWS` to 16..48 without updating the test; fixed on the branch (`028272b`, accepts "", 16, 17,
+32, 48 and rejects 0/15/49/garbage), then `test_round_rows.py` and `test_scripts.py` (35/35) passed;
+`scripts/port_test.sh` is 148/153, identical on the base `cf3cbaa` tree (pre-existing golden drift,
+not this branch). Boot healthy both ranks, quantized Engram lines, no bad log lines
+(`decode-scaling/bootcheck.txt`), head MemAvailable 8.6 GiB / worker 9.4 GiB.
+
+### Kit audit (read-only, actual kit on head)
+
+`~/.cache/huggingface/tensorfold-dsv41/kit-abe07c7d/kit`, `kit_variants.py audit --rows 16/32/48
+--engine-split` (`decode-scaling/kit-audit.txt`): every `_rowmm_parts` gate 17..32 / 17..48 is
+covered by the engine's 16-row split (`split 16+16` / `16+16+16`, rc=1 because of 2 pre-existing
+`MISSING _hc_mix_part rows 1/2 WORLD=2 XPF=1` entries that are also missing at baseline `--rows 16`);
+no new missing launches are introduced by 32/48-row rounds. `ROUND_ROWS=32` and `48` booted and ran
+decode without kernel-variant errors.
+
+### Decode sweep (same image; sparkDash 3 reps per cell; fresh boots per env; <=60 C every warmup/rep)
+
+Aggregate decode tok/s deltas vs default (prose/code t0 x1–x4; prose/code t0.7 thinking x1/x4):
+
+| Arm | prose t0 x1/x2/x3/x4 | code t0 x1/x2/x3/x4 | prose t0.7 x1/x4 | code t0.7 x1/x4 |
+| --- | --- | --- | --- | --- |
+| base | 74.21 / 110.23 / 133.27 / 155.79 | 117.93 / 150.34 / 166.56 / 161.64 | 61.81 / 113.85 | 67.70 / 123.08 |
+| `TURN_ALL=1` | −0.3 / −0.4 / −0.4 / **+1.2%** | −0.1 / +0.1 / −0.2 / +0.2% | +0.2 / +0.2% | −0.2 / −0.3% |
+| `RROWS=16` | −0.1 / −0.1 / −0.3 / +1.4% | +0.3 / +0.3 / +0.2 / +1.5% | +0.3 / 0.0% | 0.0 / −0.2% |
+| `RROWS=16 TURN_ALL=1` | −0.1 / −0.4 / −0.2 / +1.1% | 0.0 / +0.1 / −0.1 / +0.8% | +0.2 / −0.2% | +0.2 / −0.3% |
+| `RROWS=32` | −0.4 / −0.1 / **+3.5%** / **−6.2%** | +0.1 / +0.4 / −1.3% / **+3.7%** | +0.1 / 0.0% | 0.0 / +0.3% |
+| `RROWS=32 TURN_ALL=1` | **−3.3 / −1.8** / +2.3 / **−9.0%** | −0.1 / +0.1 / −1.4 / +4.2% | 0.0 / −0.2% | −0.4 / +0.5% |
+| `RROWS=48` | −0.6 / 0.0 / +3.1 / **−6.1%** | +0.1 / +0.3 / −1.5 / **+4.1%** | −0.1 / 0.0% | −0.1 / +0.3% |
+| `RROWS=48 TURN_ALL=1` | −0.2 / −0.2 / +3.5 / **−6.4%** | −0.2 / +0.3 / −1.8 / +4.1% | 0.0 / +0.1% | −0.3 / +0.4% |
+
+`TURN_ALL=1` is flat (~±0.4%) except one prose x4 +1.2% sample; 16-row arms reproduce base within
+noise. Wider rounds (`32`/`48`) raise code t0 x4 ~+4% (tokens/round 3.82 -> 4.88) but regress
+prose t0 x4 by ~6-6.4% (tokens/round 2.56 -> 2.51) and code x3 by ~1.4%; with `TURN_ALL=1` they also
+regress prose x1/x2 (~-3.3/-1.8%) and prose x4 to -9.0%. Per-cell wave samples are consistent (CV
+<0.5%), so this is a real cell trade-off, not noise. No arm is non-inferior across x1/x2 and t0.7
+thinking and none gives a repeatable gain wide enough to adopt.
+
+### Fixed-R checks (`TF_DS_FIX_K=1..4`, `code_t0_off`, 2 reps, x1–x4; round_ms = decode_ms / rounds)
+
+| K | x1 TTFT / round / tpr | x2 | x3 | x4 |
+| --- | --- | --- | --- | --- |
+| 1 | 197.9 ms / 32.97 ms / 2.306 | 287.2 / 43.60 / 2.180 | 404.9 / 55.93 / 2.165 | 499.1 / 66.46 / 2.128 |
+| 2 | 195.3 / 37.07 / 3.244 | 286.3 / 51.70 / 3.105 | 404.4 / 66.40 / 3.077 | 500.6 / 79.85 / 3.034 |
+| 3 | 193.6 / 40.22 / 3.912 | 287.0 / 57.88 / 3.874 | 394.3 / 75.31 / 3.861 | 502.9 / 89.37 / 3.712 |
+| 4 | 194.6 / 42.79 / 4.483 | 286.3 / 63.17 / 4.483 | 393.8 / 82.37 / 4.500 | 507.8 / 86.89 / 3.737 |
+
+TTFT, acceptance (0.805-0.906) and tokens/round scale with K as expected; the default scheduling
+has no round-row bottleneck that a wider-round switch fixes without the prose x4 trade-off.
+
+Default-image gates (`run_gates.sh`): smoke OK, validate 8/8, toolcheck OK, needle CORRECT
+(194,871 tok, 63.7 s), `tool_choice: none` pass (5854 = auto, no tool_calls, repeat cached 4096), live
+streamed tool call valid and server healthy; fixed greedy hashes p1–p3/p6 match baseline, p4
+`add12d485f3f` is a known baseline nondeterministic outcome, p5 `67ae878bd5d4`.
+
+**Verdict: rejected** — no repeatable gain from `TF_DS_DECODE_TURN_ALL` or wider `ROUND_ROWS`;
+wider rounds regress prose x4 (and `TURN_ALL`+wider regress prose x1/x2). The integration branch does
+not include the decode-scaling patch or the recipe `ROUND_ROWS` extension/test change; the branch keeps
+them together with this results commit.
