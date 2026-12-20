@@ -110,6 +110,27 @@ checked in); and the engine's behaviour at the memory floor under heavy concurre
 that can freeze a Spark; see [Memory and safety](memory-and-safety.md)).
 
 
+## 2026-12-20 — follow-up integration image `e1b7c4ab28b5` (MoE FP8 slab 48 + docs/tools)
+
+Integration branch `perf/ds41-adopted-2026-12-20` from `cf3cbaa` (`develop-1214` untouched) keeps `0001`–`0090`
+unchanged and adds one engine patch, `zig/patches/0091-dsv41-moe-fp8-slab48.patch` (bit-exact MoE FP8 prefill
+`x_rot` slab 32 -> 48, `kSlabItemsFp8` in `moe_prefill_fp8.cuh` + `moe_prefill_fp8.zig`), plus the docs cleanup,
+determinism investigation, and tools `tools/determinism_probe.py` / `tools/prefill_consistency.py` (evidence and
+`REPORT.md` under `runs/improvement-2026-12-20/` on the Spark head; detailed branch notes are in the local
+`LOCAL.md`). Fresh `0001`–`0091` series apply check passed; host `zig build test --summary all` **23/23 steps, 652/652
+tests**. Final image `tensorfold-dsv41:exl3-tp2-e1b7c4ab28b5` (`tf.patches=e1b7c4ab28b5`, engine `fbbc971`, kit
+`abe07c7d`) booted on both ranks: health OK, quantized Engram lines both ranks, `engram-lead: on`, no
+memguard/stall/pair-broken/DISABLED/NCCL timeout/OOM/swap; MemAvailable 8.3/9.2 GiB; disk 2.3T free.
+Gates (`final/gates-integration-*`): smoke OK, validate 8/8, toolcheck OK, needle CORRECT (194,871 tok, 66.7 s),
+`tool_choice: none` (5854 = auto, no tool_calls, repeat cached 4096), live streamed tool call valid + healthy;
+fixed greedy hashes match baseline within the known p4/p5 nondeterminism.
+Final full sparkDash on a fresh boot (`final-sparkdash.json|md`; both Sparks <=60 C before every step: 116 wait
+events, max 16.6 s, total logged wait 536 s): prefill **3,280.9 / 3,278.9 / 3,348.9 / 3,357.6 / 3,288.0 / 3,159.1 /
+3,056.1 tok/s** at 4K/8K/16K/32K/64K/128K/256K (TTFT 1.43/2.68/5.08/9.94/20.12/41.68/85.96 s; +0.7/+3.2/+2.7/+1.2/
++1.4/+0.7/+2.1% vs the previous table); decode 1/2/3/4 streams prose t0 **74.2/110.0/133.3/157.2**, prose t0.7
+thinking **61.9/84.7/100.7/114.0**, code t0 **118.2/151.2/167.0/162.1**, code t0.7 thinking **67.7/95.7/111.1/123.2**
+aggregate tok/s.
+
 ## 2026-12-20 — final integration image `666200ce7376` (profile diagnostics + Engram prompt AIO threshold)
 
 Final integrated base `cf3cbaa` adds one consolidated patch, `0090-dsv41-profile-engram-aio.patch`

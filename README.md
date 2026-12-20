@@ -30,21 +30,22 @@ the configuration in [`.env.example`](.env.example) at the time of these runs: `
 `ENGRAM_WKV_FP8=1`, `TF_DS_ENGRAM_DEDUP=1`, `TF_DS_IDX_SPLIT=1`, `ENGRAM_AIO=1`, `TF_DS_ENGRAM_LEAD=1` (long prompts),
 `TF_DS_ENGRAM_AIO_FROM=70000`, T25/T26/T27 off. Up to 4 streams,
 drafts on, real prose and code prompts, sparkDash's cells (5 reps each; reproduced on 2026-12-20 with
-`tools/sparkdash_bench.py` on the final image `tensorfold-dsv41:exl3-tp2-666200ce7376`, waiting for both Sparks to cool
-to <=60 C before each measurement; BF16 Engram exchange `0089` and the `0090` profile/Engram AIO threshold on):
+`tools/sparkdash_bench.py` on the final image `tensorfold-dsv41:exl3-tp2-e1b7c4ab28b5`, waiting for both Sparks to cool
+to <=60 C before each measurement; BF16 Engram exchange `0089`, the `0090` profile/Engram AIO threshold and the
+`0091` MoE FP8 prefill slab-48 change on):
 
 | Decode, tok/s (aggregate, per stream, TTFT) | 1 stream | 2 streams | 3 streams | 4 streams |
 | --- | --- | --- | --- | --- |
-| Prose, temperature 0, thinking off, top_k 20 | 73.7 (TTFT 128 ms) | 109.8 total, 56.1 each (TTFT 229 ms) | 132.3 total, 45.1 each (TTFT 305 ms) | 157.0 total, 40.9 each (TTFT 379 ms) |
-| Prose, temperature 0.7, thinking on, top_k 20 | 61.5 (TTFT 206 ms) | 84.2 total, 44.9 each (TTFT 331 ms) | 100.1 total, 35.4 each (TTFT 438 ms) | 113.2 total, 29.8 each (TTFT 545 ms) |
-| Code, temperature 0, thinking off, top_k 20 | 117.4 (TTFT 195 ms) | 149.6 total, 76.2 each (TTFT 288 ms) | 166.0 total, 57.6 each (TTFT 404 ms) | 162.4 total, 43.4 each (TTFT 499 ms) |
-| Code, temperature 0.7, thinking on, top_k 20 | 67.1 (TTFT 262 ms) | 95.0 total, 52.0 each (TTFT 387 ms) | 110.5 total, 40.8 each (TTFT 523 ms) | 122.2 total, 33.6 each (TTFT 651 ms) |
+| Prose, temperature 0, thinking off, top_k 20 | 74.2 (TTFT 129 ms) | 110.0 total, 56.2 each (TTFT 228 ms) | 133.3 total, 45.5 each (TTFT 303 ms) | 157.2 total, 41.0 each (TTFT 378 ms) |
+| Prose, temperature 0.7, thinking on, top_k 20 | 61.9 (TTFT 205 ms) | 84.7 total, 45.0 each (TTFT 329 ms) | 100.7 total, 35.6 each (TTFT 436 ms) | 114.0 total, 30.0 each (TTFT 544 ms) |
+| Code, temperature 0, thinking off, top_k 20 | 118.2 (TTFT 195 ms) | 151.2 total, 77.0 each (TTFT 288 ms) | 167.0 total, 57.8 each (TTFT 401 ms) | 162.1 total, 43.2 each (TTFT 497 ms) |
+| Code, temperature 0.7, thinking on, top_k 20 | 67.7 (TTFT 261 ms) | 95.7 total, 52.3 each (TTFT 387 ms) | 111.1 total, 41.0 each (TTFT 520 ms) | 123.2 total, 33.9 each (TTFT 649 ms) |
 
 | Prefill, prompt tokens | 4K | 8K | 16K | 32K | 64K | 128K | 256K |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| tok/s | 3,256.2 | 3,177.1 | 3,262.4 | 3,319.3 | 3,243.0 | 3,135.8 | 2,993.9 |
-| TTFT | 1.46 s | 2.78 s | 5.22 s | 10.07 s | 20.41 s | 42.00 s | 87.76 s |
-| Prompt tokens counted | 4,113 | 8,210 | 16,405 | 32,786 | 65,556 | 131,090 | 262,163 |
+| tok/s | 3,280.9 | 3,278.9 | 3,348.9 | 3,357.6 | 3,288.0 | 3,159.1 | 3,056.1 |
+| TTFT | 1.43 s | 2.68 s | 5.08 s | 9.94 s | 20.12 s | 41.68 s | 85.96 s |
+| Prompt tokens counted | 4,118 | 8,209 | 16,404 | 32,789 | 65,555 | 131,095 | 262,168 |
 
 To reproduce these exact cells, run `python3 tools/sparkdash_bench.py` on the Spark head (stdlib only;
 source protocol: `MiaAI-Lab/sparkDash` commit `1a728d0`). It recreates sparkDash's decode cells (prose/code,
@@ -78,6 +79,9 @@ prompt AIO/LEAD threshold) keeps short prompts on the reader pool and reads long
 `TF_DS_ENGRAM_AIO_FROM`) with AIO/`TF_DS_ENGRAM_LEAD` a chunk ahead: 128K +1.6% and 256K +2.5% in the final full run
 (256K TTFT 89.95 -> 87.76 s), with 4K-64K and decode within run-to-run noise; details in
 [docs/perf-followup-plan.md](docs/perf-followup-plan.md) and [docs/prefill-knob-sweep-plan.md](docs/prefill-knob-sweep-plan.md).
+`0091` raises the MoE FP8 prefill `x_rot` slab from 32 to 48 items (bit-exact scheduling change; +0.6-1.3% in the
+sweep and +0.3-0.6% in A/B/A across 8K-256K, decode flat; the final full run above is +0.7-3.2% vs the previous table
+at 4K-256K, with 256K TTFT 87.76 -> 85.96 s); details in [docs/measurements.md](docs/measurements.md).
 Every code or patch change must pass the host test
 suite 100% before merge — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
