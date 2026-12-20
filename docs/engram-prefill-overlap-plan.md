@@ -22,8 +22,9 @@ the GPU layers, without changing prompt bits or regressing 4K–64K prefill or d
   ring for safetensors (two reads per row), leaving the other half available to a concurrent
   gather on the same layer ring (previous packed batch used a quarter of the ring). The bytes
   and row decode are unchanged.
-- Default path (`TF_DS_ENGRAM_DBLBUF` unset or `0`) is byte-for-byte the previous 0090 behavior;
-  `TF_DS_ENGRAM_DBLBUF=1` is the experimental arm.
+- Default path (`TF_DS_ENGRAM_DBLBUF` unset or `0`) keeps the previous single-slot read-ahead
+  scheduling and outputs; the only shared change is the deeper AIO batch in `aioGather`.
+  `TF_DS_ENGRAM_DBLBUF=1` is the experimental double-buffer arm.
 
 No prompt math, routing, kernel arithmetic, or decode path changes. Expected bit-identical
 outputs.
