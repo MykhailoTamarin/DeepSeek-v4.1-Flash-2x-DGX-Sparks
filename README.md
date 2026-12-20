@@ -211,6 +211,9 @@ zig/Dockerfile, zig/patches  the engine image; patches to the pinned engine (see
 model/chat_template.jinja    the chat template rank 0 serves
 tools/validate.py            an end-to-end check of a running server
 tools/bench.py               prefill, decode, multi-stream and needle measurements as JSON, with `--compare A.json B.json`
+tools/sparkdash_bench.py     sparkDash protocol decode/prefill benchmark cells (cooldown, fresh salts, JSON/Markdown)
+tools/prefill_consistency.py repeat sparkDash short-prefill runs across boots and summarize median/variance/CV
+tools/determinism_probe.py    repeated fixed greedy prompts to probe token-hash determinism (serial/parallel/fresh prefix)
 tools/exact.py               records a server's replies (token hashes) on a fixed prompt set and compares two records: proves a new image equals the old one
 tools/smoke.py               a quick correctness check: health, stop strings, streaming, a tool call and its result
 tools/prompt_reuse.py        a conversation resumes from its kept prompt state (from the GLM-5.3-Flash recipe)
