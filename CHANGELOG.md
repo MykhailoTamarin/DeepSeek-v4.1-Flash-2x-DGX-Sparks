@@ -66,8 +66,7 @@ branches (which are now closed; evidence under `runs/perf-followup-2026-12-19/` 
 ## 2026-12-19 — performance investigation (`perf/ds41-perf-investigations`)
 
 Branch `perf/ds41-perf-investigations`, forked from `develop-1214` at `9a6a8d5` (`develop-1214` is not modified).
-Full method, profiles and evidence: [`docs/perf-investigations.md`](docs/perf-investigations.md); receipts in
-`runs/perf-investigations-2026-12-19/` on the Spark head.
+Receipts were recorded under `runs/perf-investigations-2026-12-19/` on the Spark head.
 
 - **Streaming draft telemetry fix** (`4dccdb1`): `tools/sparkdash_bench.py` and `tools/bench.py` now read the stream's
   final top-level `speculative`/`tensorfold` blocks, so every decode wave/run reports `drafted`, `accepted`,

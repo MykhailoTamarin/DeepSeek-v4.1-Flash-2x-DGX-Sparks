@@ -2,9 +2,8 @@
 
 Branch: `perf/ds41-determinism-docs` (independent from base commit `cf3cbaa`, patches
 `0001`–`0090`; `develop-1214` is not used or modified by this branch).
-Code: `tools/determinism_probe.py`; docs cleanup in `docs/perf-followup-plan.md`,
-`docs/prefill-knob-sweep-plan.md`, `docs/perf-investigations.md`, `docs/measurements.md`,
-`CHANGELOG.md`, `zig/patches/README.md`. No engine patch in this branch yet.
+Code: `tools/determinism_probe.py`; docs cleanup in `docs/measurements.md`,
+`CHANGELOG.md`, `zig/patches/README.md` (stale experiment-plan docs removed). No engine patch in this branch.
 
 ## Goal
 
@@ -12,9 +11,8 @@ Code: `tools/determinism_probe.py`; docs cleanup in `docs/perf-followup-plan.md`
    occasionally the long `p5` prompt; `tools/determinism_probe.py` uses the fixed-hash gate's 800-word case): isolate whether it is FP8 kernel reduction/batch order,
    prompt-cache state, concurrency, or the draft path; implement a deterministic fix if practical,
    otherwise document the exact repro and known non-determinism with evidence.
-2. Clean stale experiment-branch/branch-local patch references in the docs so they point to the
-   merged `zig/patches/0090-dsv41-profile-engram-aio.patch`, base commit `cf3cbaa`, and evidence
-   under `runs/perf-followup-2026-12-19/` / `runs/perf-investigations-2026-12-19/` on the Spark head.
+2. Clean stale experiment-branch/branch-local patch references in the docs; point the active docs at
+   the merged `zig/patches/0090-dsv41-profile-engram-aio.patch` and base commit `cf3cbaa`.
 
 ## What this branch provides
 

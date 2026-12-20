@@ -73,12 +73,10 @@ with the build/test plan in
 [docs/prefill-decode-ports-test-plan.md](docs/prefill-decode-ports-test-plan.md) and the agent prompt in
 [AGENT.md](AGENT.md). `0089` keeps the Engram projection in BF16 and exchanges BF16 instead of FP32 across
 the ranks (bit-identical; prefill +2.0–2.6% in A/B/A, and the final full run above is +0.7–4.9% faster than
-the previous table at 4K–256K); the investigation is in
-[docs/perf-investigations.md](docs/perf-investigations.md). `0090` (profile/graph-timer diagnostics plus the Engram
+the previous table at 4K–256K). `0090` (profile/graph-timer diagnostics plus the Engram
 prompt AIO/LEAD threshold) keeps short prompts on the reader pool and reads long prompts (>= 70,000 tokens,
 `TF_DS_ENGRAM_AIO_FROM`) with AIO/`TF_DS_ENGRAM_LEAD` a chunk ahead: 128K +1.6% and 256K +2.5% in the final full run
-(256K TTFT 89.95 -> 87.76 s), with 4K-64K and decode within run-to-run noise; details in
-[docs/perf-followup-plan.md](docs/perf-followup-plan.md) and [docs/prefill-knob-sweep-plan.md](docs/prefill-knob-sweep-plan.md).
+(256K TTFT 89.95 -> 87.76 s), with 4K-64K and decode within run-to-run noise.
 `0091` raises the MoE FP8 prefill `x_rot` slab from 32 to 48 items (bit-exact scheduling change; +0.6-1.3% in the
 sweep and +0.3-0.6% in A/B/A across 8K-256K, decode flat; the final full run above is +0.7-3.2% vs the previous table
 at 4K-256K, with 256K TTFT 87.76 -> 85.96 s); details in [docs/measurements.md](docs/measurements.md).
@@ -194,7 +192,7 @@ decode (`live`, the default; `zig/patches/README.md`, `0065`).
 - [Spill v2 and KV sharding](docs/spill-and-kv-sharding.md) (ported, off by default) and [the port's settings](docs/PORT-RECIPE.md)
 - [Abliterated mode](docs/abliterated.md)
 - [Status and measurements](docs/measurements.md): what was checked, the official benchmarks and their history
-- [Prefill/decode backports](docs/prefill-decode-ports.md) (`0086`–`0088`), [performance investigations](docs/perf-investigations.md) (`0089`), the [Spark test plan](docs/prefill-decode-ports-test-plan.md) and the [agent prompt](AGENT.md)
+- [Prefill/decode backports](docs/prefill-decode-ports.md) (`0086`–`0088`), the [Spark test plan](docs/prefill-decode-ports-test-plan.md) and the [agent prompt](AGENT.md)
 - [The engine](docs/zig-engine.md), [systemd](docs/systemd.md), [Hermes Agent](docs/hermes-agent.md), [fork deploys](docs/FORK-DEPLOY.md)
 - [Engine patches](zig/patches/README.md), [CHANGELOG](CHANGELOG.md), [CREDITS](CREDITS.md)
 
