@@ -1,7 +1,8 @@
 # Performance investigations (prefill / decode)
 
-Branch: `perf/ds41-perf-investigations` (from `develop-1214` at `9a6a8d5`; `develop-1214` is not modified by this work).
-Final adopted patch: `zig/patches/0089-dsv41-engram-bf16-exchange.patch`, always on.
+Historical investigation for the closed `perf/ds41-perf-investigations` experiment (base commit `9a6a8d5`).
+Adopted patch: `zig/patches/0089-dsv41-engram-bf16-exchange.patch`, always on; evidence under
+`runs/perf-investigations-2026-12-19/` on the Spark head.
 
 ## Instrumentation and method
 

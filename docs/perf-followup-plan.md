@@ -1,7 +1,11 @@
 # Follow-up performance plan — profile gaps and host/overlap fixes
 
-Branch: `perf/ds41-profile-overlap` (from `develop-1214` at `1b143ea`; `develop-1214` is untouched).
-Current production image: `tensorfold-dsv41:exl3-tp2-79b541ef974c` (final image from `0089`).
+Historical plan/results for the closed profile/overlap experiment (base commit `1b143ea`, before the
+consolidated patch). Its adopted diagnostics and Engram prompt AIO threshold are merged in the tree as
+`zig/patches/0090-dsv41-profile-engram-aio.patch` (base commit `cf3cbaa`); the rejected pinned-row
+experiment is not in the tree. Evidence is under `runs/perf-followup-2026-12-19/` on the Spark head.
+Current production image at the time of this plan: `tensorfold-dsv41:exl3-tp2-79b541ef974c` (final
+image from `0089`).
 
 This plan targets the two large unexplained gaps found by the previous investigation:
 
@@ -17,9 +21,9 @@ The rank-1 `RANK1_PROFILE=2` round phase timer also emitted `cuEventSynchronize:
 CUDA_ERROR_INVALID_VALUE` / `follow_refused: CudaFailed` on graph rounds; `PhaseTimer` events were
 recorded inside a stream capture.
 
-## Already implemented on this branch (patch `0090`)
+## Merged in `0090-dsv41-profile-engram-aio.patch` (profile/diagnostics + Engram prompt AIO threshold)
 
-`zig/patches/0090-dsv41-profile-host-timers.patch` (profile/diagnostics only; no normal-path behavior):
+The profile/diagnostics portion (no normal-path behavior):
 
 - **Fix graph-round PhaseTimer error** in `round.zig` (`Graphs.run`): suppress `rd.timer` marks while
   capturing a stretch; restore it after capture. Eager rounds (`GRAPHS=0`) still record phase timings.
@@ -34,11 +38,13 @@ recorded inside a stream capture.
 
 ## Phase 0 — build and verify patch 0090
 
-On Spark head (detached jobs; keep existing image for rollback):
+On Spark head (detached jobs; keep existing image for rollback). The experiment branch was closed
+after `0090-dsv41-profile-engram-aio.patch` was consolidated into the base commit `cf3cbaa`; use the
+integration/feature branch under test instead of the deleted branch name:
 
 ```bash
 cd /home/administrator/DeepSeek-v4.1-Flash-2x-DGX-Sparks
-git fetch origin && git checkout perf/ds41-profile-overlap && git merge --ff-only origin/perf/ds41-profile-overlap
+git fetch origin && git checkout <integration-or-feature-branch> && git pull --ff-only
 export PATH="$HOME/.local/bin:$PATH"
 # fresh apply check + host tests in a CPU-only container (use current running image as toolchain)
 # (clone TensorFold at fbbc971, apply zig/patches/0001..0090, docker run --rm --network none ... /opt/zig/zig build test --summary all)
@@ -140,7 +146,7 @@ memguard/stall/pair-broken/DISABLED/NCCL/OOM. Profile boot `RANK1_PROFILE=2`:
 
 Rank-1 `follow_profile` on `code_t0_off` x4 (2 reps, profile timings are attribution only):
 
-| field | before 0091 | after pinned rows (0091) |
+| field | before pinned rows | after pinned rows (rejected experiment) |
 | --- | --- | --- |
 | rounds | 243 | 118 |
 | `enqueue_ms` | 26.38 | 3.90 |
@@ -156,25 +162,26 @@ Prefill rank-1 `prefill_engram_ms` (profile boot, 128K+256K, 310 calls / 155 chu
 inflate `apply`; `wait` is the read-ahead join). `prefill_phases_ms.engram` = 156.6 ms/chunk
 (12.9% of the 1,216.5 ms/chunk phase total). The join wait is the next-chunk `engramReadAheadAll`
 (two layers serial on the reader pool) not quite finishing before the next chunk's first Engram
-layer; `ENGRAM_AIO`/`TF_DS_ENGRAM_LEAD` are swept on `perf/ds41-prefill-knobs`.
+layer; `ENGRAM_AIO`/`TF_DS_ENGRAM_LEAD` were swept in the closed prefill-knob experiment; results are in
+`docs/prefill-knob-sweep-plan.md` and evidence under `runs/perf-followup-2026-12-19/`.
 
-### Branch-local patch `0091` pinned Engram decoded row buffers — tested, rejected for performance (not in the integration branch)
+### Rejected experiment: pinned Engram decoded row buffers (branch-local patch, not in the tree)
 
-`0091-dsv41-engram-pinned-rows.patch` allocates `EngramHost.rows`/`ahead_rows` in pinned
+The rejected branch-local patch allocated `EngramHost.rows`/`ahead_rows` in pinned
 `cuda.HostBuffer` memory (with per-buffer events before reuse) so the streamed HtoD copies are
 truly asynchronous. It removed the 23.7 ms host enqueue stall (enqueue 26.38 → 3.90 ms) but did
 **not** move throughput: on image `65aec3801880` (3-rep sparkDash, ≤60 °C before every step,
 fresh salts, `cached_tokens=0`):
 
-| cell | base `79b...` README | `0090+0091` 3-rep |
+| cell | base `79b...` README | `0090` + pinned-row experiment 3-rep |
 | --- | --- | --- |
 | prose t0 x1/x2/x3/x4 | 72.5 / 110.2 / 131.6 / 157.5 | 73.6 / 110.2 / 133.3 / 158.2 |
 | code t0 x1/x2/x3/x4 | 118.3 / 151.5 / 166.7 / 162.0 | 118.3 / 151.4 / 167.3 / 163.4 |
 | prefill 64K/128K/256K | 3,245.9 / 3,087.7 / 2,920.1 | 3,068.1 / 3,085.7 / 2,824.3 |
 
-Correctness on `0090+0091`: smoke OK, validate 8/8, toolcheck OK, needle CORRECT (194,871 tok,
+Correctness on `0090` + pinned-row experiment: smoke OK, validate 8/8, toolcheck OK, needle CORRECT (194,871 tok,
 65.8 s), `tool_choice: none` (prompt tokens 5854 = auto, no tool_calls, repeat cached 4096),
 live streamed tool call valid, fixed greedy hashes bit-identical to `79b...` (6/6). The host
-stall was not on the GPU critical path (the round waits for the GPU anyway), so `0091` is not
-adopted in the final integration; `0090` (diagnostics + graph timer fix, no normal-path change)
-is the branch's adopted change.
+stall was not on the GPU critical path (the round waits for the GPU anyway), so the pinned-row
+patch is not adopted in the base tree; `0090-dsv41-profile-engram-aio.patch` (diagnostics + graph
+timer fix + Engram prompt AIO threshold) is the merged change.
