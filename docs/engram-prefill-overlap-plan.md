@@ -93,3 +93,61 @@ permanently. Use a per-boot env override and restore it after.
 Leave `TF_DS_ENGRAM_DBLBUF` unset or `0` (previous behavior), or restore image
 `tensorfold-dsv41:exl3-tp2-666200ce7376`. Do not delete old images, models, Engram shards,
 checkpoints, caches, or `runs/` evidence.
+
+## Results — 2026-12-20 (Spark head, branch image `0221ac006bb2`)
+
+Tested on branch `perf/ds41-engram-prefill-overlap` (`610c5a4`), patch
+`zig/patches/0091-dsv41-engram-prefill-overlap.patch`, image
+`tensorfold-dsv41:exl3-tp2-0221ac006bb2` (`tf.patches=0221ac006bb2`, engine `fbbc971`, kit `abe07c7d`).
+Fresh patch apply and host `zig build test --summary all`: 23/23 steps, 652/652 tests passed.
+Both ranks booted healthy on the branch image with quantized Engram lines and `engram-lead: on`
+(`B` also logs `engram-lead: double-buffered prefetch on`), no memguard/stall/pair-broken/DISABLED/NCCL
+timeout/OOM/swap lines. Evidence: `runs/improvement-2026-12-20/engram-prefill-overlap/` on the head.
+
+A/B/A on the same image (`TF_DS_ENGRAM_DBLBUF=0` / `1` / `0`), sparkDash prefill protocol, fresh UUID
+salts, `cached_tokens=0` on every row, both Sparks <= 60 C before every warmup/calibration/size/rep
+(built-in gate; waits in the JSON `cooldown` fields). Each arm did a full 4K–256K run plus two extra
+64K/128K/256K runs (n=3 at 4K/8K/16K/32K/256K, n=6 at 64K/128K):
+
+| Prefill tok/s (median) | 4K | 8K | 16K | 32K | 64K | 128K | 256K |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A1 DBLBUF=0 | 3,257.5 | 3,276.9 | 3,330.7 | 3,345.6 | 3,294.4 | 3,166.8 | 3,047.0 |
+| B DBLBUF=1 | 3,217.8 | 3,241.7 | 3,312.5 | 3,329.5 | 3,288.0 | **2,927.8** | **2,739.0** |
+| A2 DBLBUF=0 | 3,223.5 | 3,245.9 | 3,308.5 | 3,339.6 | 3,289.2 | 3,166.4 | 3,044.8 |
+| B vs A mean | −1.1% | −1.1% | −0.2% | −0.1% | −0.1% | **−7.5%** | **−10.1%** |
+
+TTFT regressed with B: 128K 41.6 -> 44.9 s, 256K 86.3 -> 95.9 s. Short 4K–64K is flat within the
+session drift seen between A1 and A2 (B matches A2). Decode (sparkDash prose/code t0, 3 reps, x1–x4):
+A1 73.8/110.1/132.9/157.5 and 117.8/150.7/166.4/162.4; B 73.8/109.6/133.1/157.5 and
+117.8/150.6/166.9/161.9; A2 73.9/110.0/132.8/157.4 and 117.5/148.5/163.8/160.3 — flat within noise.
+
+Profile (`RANK1_PROFILE=2`, 128K/256K fresh-salt prefill, rank 0 stopped first to capture rank-1
+profile; profile timings are attribution only, no `cuEventSynchronize`/`follow_refused` lines):
+
+| rank-1 profile | p0-128 (DBLBUF=0) | p1-128 (DBLBUF=1) | p1-256 (DBLBUF=1) |
+| --- | ---: | ---: | ---: |
+| `prefill_engram_ms.calls` | 156 | 156 | 150 |
+| `prefill_engram_ms.wait` ms/call | 22.08 | **182.55** | **190.30** |
+| `prefill_engram_ms.apply` ms/call | 352.31 | 333.67 | 366.41 |
+| `prefill_phases_ms.engram` ms/chunk | 50.495 | **338.621** | **358.514** |
+| `prefill_phases_ms.chunks` | 78 | 78 | 75 |
+
+The double-buffer path's wait is ~8× higher and the Engram prompt phase ~6.7× higher under the same
+profile: concurrent gathers on a layer's ring contend with/serialize the current chunk's read, so
+overlap does not materialize and throughput drops. No prompt math changes; fixed greedy hashes:
+default A2 matched the baseline 6/6 (`p1`–`p6`; p4 `6bbfd786d03f`, p5 `67ae878bd5d4`), and B's p4/p5
+(`add12d485f3f`/`a49a7ca27e26`) are the other two known baseline nondeterministic outcomes.
+
+Correctness gates: A2 default — smoke OK, validate 8/8, toolcheck OK, needle CORRECT (194,871 tok),
+`tool_choice: none` (5854 = auto, no tool_calls, repeat cached 4096), live streamed tool call valid
+and server healthy; B — same gates all passed (needle CORRECT, 194,871 tok, 71.2 s).
+
+Base-image comparison (creative isolation of the shared `aioGather` half-ring packed batch change):
+`IMAGE=tensorfold-dsv41:exl3-tp2-666200ce7376` (no `0091`), 3 fresh-salt 64K/128K/256K runs, gave
+medians 3,303.9 / 3,174.7 / 3,049.2 tok/s vs branch A (`DBLBUF=0`, n=12/12/6) 3,292.5 / 3,166.4 /
+3,045.4 tok/s — the half-ring batch change is −0.35% / −0.26% / −0.13% (neutral/slightly slower), so
+it is not adopted on its own either.
+
+Verdict: **rejected** — `TF_DS_ENGRAM_DBLBUF=1` repeatably regresses 128K/256K by −7.5%/−10.1% and
+does not improve 4K–64K or decode; the shared half-ring batch change shows no gain over the base image.
+Switch stays off/out of the integration branch; patch `0091` is not adopted.
