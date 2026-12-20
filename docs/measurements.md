@@ -112,8 +112,9 @@ that can freeze a Spark; see [Memory and safety](memory-and-safety.md)).
 
 ## 2026-12-20 — final integration image `666200ce7376` (profile diagnostics + Engram prompt AIO threshold)
 
-Final integration branch `perf/ds41-overnight-adopted` (from `develop-1214` at `1b143ea`; `develop-1214`
-untouched) adds one consolidated patch, `0090-dsv41-profile-engram-aio.patch`:
+Final integrated base `cf3cbaa` adds one consolidated patch, `0090-dsv41-profile-engram-aio.patch`
+(consolidated from the closed profile/overlap and prefill-knob experiments; evidence under
+`runs/perf-followup-2026-12-19/` on the Spark head):
 - Profile diagnostics: suppress `PhaseTimer` marks during CUDA graph capture (no more rank-1
   `cuEventSynchronize`/`follow_refused` errors), profile-only prefill Engram `wait`/`apply` and follower
   `engram_decode_ms`/`engram_upload_ms` timers; no normal-path behavior.
@@ -132,7 +133,7 @@ prose t0.7 thinking **61.5 / 84.2 / 100.1 / 113.2**, code t0 **117.4 / 149.6 / 1
 **67.1 / 95.0 / 110.5 / 122.2** aggregate tok/s. Compared with `79b...`: 128K +1.6%, 256K +2.5%, short prefill within
 session noise (-2.0% 8K .. +0.5% 4K), decode within noise.
 
-Rejected experiments (kept on their feature branches/evidence, not in the integration branch): branch 1 pinned
+Rejected experiments (evidence under `runs/perf-followup-2026-12-19/`, not in base `cf3cbaa`): branch 1 pinned
 Engram row buffers (host enqueue 26.4 -> 3.9 ms but throughput unchanged); branch 3 draft scheduling knobs
 (`TF_DS_ROUND_MS`, `MOST_DRAFTS`, `DRAFT_SLACK`, `COPY_RATE`, `T25_DRAFT_CAL`, `DRAFTS=0`; no repeatable win);
 branch 4 exact-R Engram decode kernels (fixed-R round times unchanged within noise, natural prompts flat).

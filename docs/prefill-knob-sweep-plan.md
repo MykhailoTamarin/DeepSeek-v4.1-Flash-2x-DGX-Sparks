@@ -1,10 +1,12 @@
-# Prefill runtime-knob sweep plan (`perf/ds41-prefill-knobs`)
+# Prefill runtime-knob sweep plan (closed experiment; merged into `0090`)
 
-Branch from `develop-1214` at `1b143ea` (no stacking; `develop-1214` untouched).
-This branch is a **plan/knob-sweep branch**: no engine patch; it boots the same base image
-(`tensorfold-dsv41:exl3-tp2-79b541ef974c` unless you add a patch) and sweeps existing engine
-knobs via environment overrides. Any winner should be promoted to a code/config change on this
-branch (or a dedicated follow-up branch) and re-gated.
+Historical plan/results for the closed prefill-knob sweep experiment (base commit `1b143ea`; no
+engine patch on that experiment branch). The adopted threshold is merged in the tree as
+`zig/patches/0090-dsv41-profile-engram-aio.patch` (base commit `cf3cbaa`); evidence is under
+`runs/perf-followup-2026-12-19/b2-*` on the Spark head. The experiment booted the base image
+`tensorfold-dsv41:exl3-tp2-79b541ef974c` and swept existing engine knobs via environment
+overrides. Any new winner belongs on a new feature branch from the current base, not on the
+closed branch name.
 
 ## Goal
 
@@ -12,7 +14,8 @@ Close remaining long-context prefill gaps after `0089` (BF16 Engram exchange): f
 prefill is 3,240.3 / 3,242.9 / 3,316.3 / 3,327.1 / 3,245.9 / 3,087.7 / 2,920.1 tok/s at
 4K–256K (still ~10% below 16K/32K peak at 256K). Profile shares on the previous image:
 `moe` 31.3%, `attn` 29.9%, `engram` 14.4% (exchange now halved), gathers 12.6%, mixes 11.7%;
-Engram phase has an unexplained wait/apply gap (branch `perf/ds41-profile-overlap` instruments it).
+Engram phase had an unexplained wait/apply gap; the profile instrumentation for it is merged in
+`0090-dsv41-profile-engram-aio.patch` (see `docs/perf-followup-plan.md`).
 
 ## Knobs to sweep (all existing `TF_DS_*`/`TF_FILL_*` env vars; start.sh forwards them to both ranks)
 
@@ -75,8 +78,8 @@ record temperatures/waits. Discard cached rows (`cached_tokens` must be 0).
   `start.sh` validation/forwarding if needed, docs/tests, and commit on this branch; rebuild/start
   final image and run all gates below.
 - If a code change is needed (e.g., preserving Engram read-ahead across pieces or overlapping
-  exchange/gate), implement on this branch (or branch `perf/ds41-profile-overlap` if it depends on
-  its profile instrumentation), document the patch, and benchmark A/B/A.
+  exchange/gate), implement it on a new feature branch from the current base (the old experiment
+  branches are closed), document the patch, and benchmark A/B/A.
 - Save evidence under `runs/perf-followup-2026-12-19/` on Spark head; never delete old `runs/`
   evidence, images, models, checkpoints, caches.
 
@@ -92,7 +95,7 @@ record temperatures/waits. Discard cached rows (`cached_tokens` must be 0).
   unless explicitly allowed to merge.
 
 
-## Results — 2026-12-19/20 sweep on image `tensorfold-dsv41:exl3-tp2-79b541ef974c` (`develop-1214` + 0089)
+## Results — 2026-12-19/20 sweep on image `tensorfold-dsv41:exl3-tp2-79b541ef974c` (base series + `0089`)
 
 All runs used `tools/sparkdash_bench.py` prefill protocol with fresh UUID salts (`cached_tokens=0` on every
 row) and the built-in both-Sparks <=60 °C cooldown before every warmup/calibration/size/rep. Evidence:
@@ -137,8 +140,10 @@ engine's open path, so the final integration patch uses 70,000). Shorter prompts
 baseline while 128K/256K keep the LEAD gain. `ENGRAM_AIO=1`, `TF_DS_ENGRAM_LEAD=1` and `TF_DS_ENGRAM_AIO_FROM=70000`
 are the new recipe defaults (`scripts/config.sh`, `.env.example`).
 
-Final image `tensorfold-dsv41:exl3-tp2-873a70762c53` (base `79b...` + 0091), host tests 23/23 steps,
-652/652 tests; boot OK, both ranks 2× `engram wkv: quantized`, `engram-lead: on`; no
+Pre-consolidation branch image `tensorfold-dsv41:exl3-tp2-873a70762c53` (base `79b...` + the
+branch-local threshold patch, before it was consolidated into `0090-dsv41-profile-engram-aio.patch`
+on base `cf3cbaa`), host tests 23/23 steps, 652/652 tests; boot OK, both ranks 2× `engram wkv: quantized`,
+`engram-lead: on`; no
 memguard/stall/pair-broken/DISABLED/NCCL/OOM. Correctness: smoke OK, validate 8/8, toolcheck OK, needle CORRECT
 (194,871 tok, 63.6 s), `tool_choice: none` (5854 prompt tokens, repeat cached 4096), live streamed tool call valid,
 fixed greedy hashes identical to `79b...` (6/6; one short case is run-to-run nondeterministic on the base image

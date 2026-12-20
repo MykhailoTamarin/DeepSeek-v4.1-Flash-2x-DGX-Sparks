@@ -1,15 +1,14 @@
 # Changelog
 
-## 2026-12-20 — overnight performance branch integration (`perf/ds41-overnight-adopted`)
+## 2026-12-20 — overnight performance integration (base `cf3cbaa`; consolidated patch `0090`)
 
-Integration branch from `develop-1214` at `1b143ea` (`develop-1214` untouched), containing only the repeatable adopted
-changes from the four independent experiment branches. Host tests **23/23 steps, 652/652 tests**; patch series
-`0001`-`0090` applies cleanly to a fresh `fbbc971` checkout. Final image
+Integrated base `cf3cbaa`, containing only the repeatable adopted changes from the four independent experiment
+branches (which are now closed; evidence under `runs/perf-followup-2026-12-19/` on the Spark head). Host tests
+**23/23 steps, 652/652 tests**; patch series `0001`-`0090` applies cleanly to a fresh `fbbc971` checkout. Final image
 `tensorfold-dsv41:exl3-tp2-666200ce7376` runs on both Sparks; old images retained for rollback.
 
-- **Adopted `zig/patches/0090-dsv41-profile-engram-aio.patch`** (one consolidated patch from branches
-  `perf/ds41-profile-overlap` and `perf/ds41-prefill-knobs`, touching `lanes_main.zig`, `model.zig`, `prompt.zig`,
-  `round.zig`):
+- **Adopted `zig/patches/0090-dsv41-profile-engram-aio.patch`** (one consolidated patch from the closed
+  profile/overlap and prefill-knob experiments, touching `lanes_main.zig`, `model.zig`, `prompt.zig`, `round.zig`):
   - Profile/diagnostics only: `PhaseTimer` marks are suppressed during CUDA graph capture, removing the rank-1
     `cuEventSynchronize: CUDA_ERROR_INVALID_VALUE` / `follow_refused` errors; profile output adds
     `prefill_engram_ms.wait/apply` and follower `engram_decode_ms`/`engram_upload_ms`. No normal-path behavior.
@@ -28,10 +27,10 @@ changes from the four independent experiment branches. Host tests **23/23 steps,
   waits): decode prose t0 73.7/109.8/132.3/157.0, prose t0.7 thinking 61.5/84.2/100.1/113.2, code t0
   117.4/149.6/166.0/162.4, code t0.7 thinking 67.1/95.0/110.5/122.2 aggregate tok/s x1-x4; prefill 4K/8K/16K/32K/
   64K/128K/256K 3,256.2/3,177.1/3,262.4/3,319.3/3,243.0/3,135.8/2,993.9 tok/s. README tables updated.
-- **Rejected (documented on their branches, not in integration):** pinned Engram row buffers (branch 1 `0091`;
-  removed the 23.7 ms host enqueue wait, throughput unchanged); draft scheduling knobs (branch 3 `0091`; no
-  repeatable win, `DRAFTS=0` reference quantified); exact-R Engram decode kernels (branch 4 `0092`; fixed-R round
-  times unchanged within noise, natural prompts flat). See `runs/perf-followup-2026-12-19/OVERNIGHT_REPORT.md`.
+- **Rejected (evidence under `runs/perf-followup-2026-12-19/`, not in base `cf3cbaa`):** pinned Engram row buffers
+  (removed the 23.7 ms host enqueue wait, throughput unchanged); draft scheduling knobs (no repeatable win,
+  `DRAFTS=0` reference quantified); exact-R Engram decode kernels (fixed-R round times unchanged within noise,
+  natural prompts flat). See `runs/perf-followup-2026-12-19/OVERNIGHT_REPORT.md`.
 
 
 ## 2026-12-19 — performance investigation (`perf/ds41-perf-investigations`)
