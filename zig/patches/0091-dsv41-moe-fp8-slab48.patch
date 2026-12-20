@@ -1,0 +1,34 @@
+diff --git a/zig/kernels/cuda/moe_prefill_fp8.cuh b/zig/kernels/cuda/moe_prefill_fp8.cuh
+index 5052ec3..d539b90 100644
+--- a/zig/kernels/cuda/moe_prefill_fp8.cuh
++++ b/zig/kernels/cuda/moe_prefill_fp8.cuh
+@@ -685,14 +685,14 @@ dn_kernel(int hidden, int inter, Tables tb, const int* __restrict__ token_sorted
+ // and permuted once (perm_a_16) so the inner m16n8k32 MMA loop needs zero B-fragment warp shuffles.
+ //   - gu_kernel_fp8 (v4): fused gate+up in one pass, kMt1Fp8=64, 3-stage k64 cp.async pipeline,
+ //     per-row Cauchy-Schwarz L2 upper-bound scale (zero per-kb rescaling, zero synchronous LDG in
+-//     K-loop, 20 MiB L2-resident x_rot slab with 32x9 = 3.0 waves of 96 CTAs, 2 CTAs/SM for all K).
++//     K-loop, 30 MiB x_rot slab with 48x9 = 4.5 waves of 96 CTAs, 2 CTAs/SM for all K).
+ //   - dn_kernel_fp8 (v4): kMt2Fp8=128, 3-stage k64 cp.async pipeline, preloaded per-k128 scales and
+ //     precomputed in-place ratios overlapped with initial cp.async (zero synchronous LDG or fdividef
+ //     in K-loop, 2 CTAs/SM for all K in {2, 3, 4}).
+ 
+ constexpr int kMt1Fp8 = 64;                           // fused gate+up rows/unit, 2 CTAs/SM for all KG in {2, 3, 4}
+ constexpr int kMt2Fp8 = 128;                          // down rows/unit, 2 CTAs/SM for all KD in {2, 3, 4}
+-constexpr int kSlabItemsFp8 = 32;                     // 32 x 2 x 64 x 5120 = 20 MiB (< 24 MiB L2), 32 x 9 = 288 = 3 waves
++constexpr int kSlabItemsFp8 = 48;                     // 48 x 2 x 64 x 5120 = 30 MiB, 48 x 9 = 432 = 4.5 waves (Spark sweep +0.6-1.3%)
+ constexpr int kGuFp8Stages = 3;
+ constexpr int kGuFp8StageA = 2 * kMt1Fp8 * 64;        // 2 proj x 64 rows x 64 e4m3 B = 8 KiB
+ constexpr int kGuFp8A = kGuFp8Stages * kGuFp8StageA;  // 24 KiB
+diff --git a/zig/src/families/dsv41/moe_prefill_fp8.zig b/zig/src/families/dsv41/moe_prefill_fp8.zig
+index 86edecd..d768070 100644
+--- a/zig/src/families/dsv41/moe_prefill_fp8.zig
++++ b/zig/src/families/dsv41/moe_prefill_fp8.zig
+@@ -33,7 +33,7 @@ const default_verify: u32 = 2;
+ const kThreads = 256;
+ const kMt1Fp8 = 64;
+ const kMt2Fp8 = 128;
+-const kSlabItemsFp8 = 32;
++const kSlabItemsFp8 = 48;
+ const kKb = 128;
+ 
+ fn envFlag(name: [:0]const u8) bool {

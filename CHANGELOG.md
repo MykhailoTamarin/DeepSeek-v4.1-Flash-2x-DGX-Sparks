@@ -1,15 +1,44 @@
 # Changelog
 
-## 2026-12-20 — overnight performance branch integration (`perf/ds41-overnight-adopted`)
+## 2026-12-20 — follow-up integration (`perf/ds41-adopted-2026-12-20`; patch `0091`)
 
-Integration branch from `develop-1214` at `1b143ea` (`develop-1214` untouched), containing only the repeatable adopted
-changes from the four independent experiment branches. Host tests **23/23 steps, 652/652 tests**; patch series
-`0001`-`0090` applies cleanly to a fresh `fbbc971` checkout. Final image
+Integration branch from base `cf3cbaa` (`develop-1214` untouched): `0001`–`0090` unchanged, one new engine patch,
+plus the docs cleanup and measurement tools.
+
+- **Adopted `zig/patches/0091-dsv41-moe-fp8-slab48.patch`** (always on): raises the MoE FP8 prefill `x_rot` slab
+  from 32 to 48 items (`kSlabItemsFp8` in `moe_prefill_fp8.cuh` and `moe_prefill_fp8.zig`; 30 MiB scratch,
+  48×9 = 4.5 waves of 96 CTAs). Bit-exact scheduling only — no arithmetic, routing, kernel or output change.
+  Spark sweep: slab48 LIFO order +1.3/+0.6/+1.0/+1.1% at 8K/32K/64K/128K vs default slab 32 (n=6/6/4/4); A/B/A vs
+  default +0.06/+0.58/+0.03/+0.34/+0.29/+0.55/+0.46% at 4K–256K; decode prose/code t0 x1–x4 flat; slab16 −1%,
+  FIFO order and the QMMA tile/threshold and `IDX_SPLIT_MIN` knobs neutral or worse and not adopted.
+- **Docs cleanup / determinism / tools**: stale experiment-doc references point to merged `0090` and `runs/` evidence;
+  `docs/determinism-investigation.md` records the fixed-greedy nondeterminism root cause (non-associative fp32
+  `atomic_add4` expert accumulation in FP8 MoE `dn_kernel_fp8`; deterministic reference `TF_DS_MOE_PREFILL_FP8=0`);
+  added `tools/determinism_probe.py` and `tools/prefill_consistency.py`.
+- **Final image `tensorfold-dsv41:exl3-tp2-e1b7c4ab28b5`** (`tf.patches=e1b7c4ab28b5`, engine `fbbc971`, kit
+  `abe07c7d`): fresh series `0001`–`0091` applies cleanly on `fbbc971`; host `zig build test --summary all`
+  **23/23 steps succeeded, 652/652 tests passed**. Both ranks booted healthy (quantized Engram lines, no
+  memguard/stall/pair-broken/DISABLED/NCCL timeout/OOM/swap); MemAvailable 8.3/9.2 GiB; disk 2.3T free.
+- **Gates**: smoke OK; validate 8/8; toolcheck OK; needle CORRECT (194,871 tok, 66.7 s); `tool_choice: none`
+  (prompt tokens 5854 = auto, no tool_calls, repeat cached 4096); live streamed tool call valid + healthy; fixed
+  greedy hashes match baseline within the known p4/p5 nondeterminism.
+- **Final sparkDash** (both Sparks ≤60 C before every warmup/calibration/size/cell/wave/rep, fresh UUID salts,
+  `cached_tokens=0`): prefill 4K/8K/16K/32K/64K/128K/256K = **3,280.9 / 3,278.9 / 3,348.9 / 3,357.6 / 3,288.0 /
+  3,159.1 / 3,056.1 tok/s** (TTFT 1.43/2.68/5.08/9.94/20.12/41.68/85.96 s; +0.7/+3.2/+2.7/+1.2/+1.4/+0.7/+2.1% vs the
+  previous table); decode x1–x4 aggregate tok/s prose t0 **74.2/110.0/133.3/157.2**, prose t0.7 thinking
+  **61.9/84.7/100.7/114.0**, code t0 **118.2/151.2/167.0/162.1**, code t0.7 thinking **67.7/95.7/111.1/123.2**.
+- Other experiment branches (Engram overlap, decode scaling, short-prefill consistency) were not adopted; evidence
+  and `REPORT.md` are under `runs/improvement-2026-12-20/` on the Spark head.
+
+## 2026-12-20 — overnight performance integration (base `cf3cbaa`; consolidated patch `0090`)
+
+Integrated base `cf3cbaa`, containing only the repeatable adopted changes from the four independent experiment
+branches (which are now closed; evidence under `runs/perf-followup-2026-12-19/` on the Spark head). Host tests
+**23/23 steps, 652/652 tests**; patch series `0001`-`0090` applies cleanly to a fresh `fbbc971` checkout. Final image
 `tensorfold-dsv41:exl3-tp2-666200ce7376` runs on both Sparks; old images retained for rollback.
 
-- **Adopted `zig/patches/0090-dsv41-profile-engram-aio.patch`** (one consolidated patch from branches
-  `perf/ds41-profile-overlap` and `perf/ds41-prefill-knobs`, touching `lanes_main.zig`, `model.zig`, `prompt.zig`,
-  `round.zig`):
+- **Adopted `zig/patches/0090-dsv41-profile-engram-aio.patch`** (one consolidated patch from the closed
+  profile/overlap and prefill-knob experiments, touching `lanes_main.zig`, `model.zig`, `prompt.zig`, `round.zig`):
   - Profile/diagnostics only: `PhaseTimer` marks are suppressed during CUDA graph capture, removing the rank-1
     `cuEventSynchronize: CUDA_ERROR_INVALID_VALUE` / `follow_refused` errors; profile output adds
     `prefill_engram_ms.wait/apply` and follower `engram_decode_ms`/`engram_upload_ms`. No normal-path behavior.
@@ -28,17 +57,16 @@ changes from the four independent experiment branches. Host tests **23/23 steps,
   waits): decode prose t0 73.7/109.8/132.3/157.0, prose t0.7 thinking 61.5/84.2/100.1/113.2, code t0
   117.4/149.6/166.0/162.4, code t0.7 thinking 67.1/95.0/110.5/122.2 aggregate tok/s x1-x4; prefill 4K/8K/16K/32K/
   64K/128K/256K 3,256.2/3,177.1/3,262.4/3,319.3/3,243.0/3,135.8/2,993.9 tok/s. README tables updated.
-- **Rejected (documented on their branches, not in integration):** pinned Engram row buffers (branch 1 `0091`;
-  removed the 23.7 ms host enqueue wait, throughput unchanged); draft scheduling knobs (branch 3 `0091`; no
-  repeatable win, `DRAFTS=0` reference quantified); exact-R Engram decode kernels (branch 4 `0092`; fixed-R round
-  times unchanged within noise, natural prompts flat). See `runs/perf-followup-2026-12-19/OVERNIGHT_REPORT.md`.
+- **Rejected (evidence under `runs/perf-followup-2026-12-19/`, not in base `cf3cbaa`):** pinned Engram row buffers
+  (removed the 23.7 ms host enqueue wait, throughput unchanged); draft scheduling knobs (no repeatable win,
+  `DRAFTS=0` reference quantified); exact-R Engram decode kernels (fixed-R round times unchanged within noise,
+  natural prompts flat). See `runs/perf-followup-2026-12-19/OVERNIGHT_REPORT.md`.
 
 
 ## 2026-12-19 — performance investigation (`perf/ds41-perf-investigations`)
 
 Branch `perf/ds41-perf-investigations`, forked from `develop-1214` at `9a6a8d5` (`develop-1214` is not modified).
-Full method, profiles and evidence: [`docs/perf-investigations.md`](docs/perf-investigations.md); receipts in
-`runs/perf-investigations-2026-12-19/` on the Spark head.
+Receipts were recorded under `runs/perf-investigations-2026-12-19/` on the Spark head.
 
 - **Streaming draft telemetry fix** (`4dccdb1`): `tools/sparkdash_bench.py` and `tools/bench.py` now read the stream's
   final top-level `speculative`/`tensorfold` blocks, so every decode wave/run reports `drafted`, `accepted`,
