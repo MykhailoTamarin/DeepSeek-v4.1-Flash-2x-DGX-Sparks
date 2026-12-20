@@ -1,0 +1,77 @@
+diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
+index c948c9a..65f5240 100644
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -36,6 +36,7 @@ pub const Model = struct {
+     draft_streams: bool = false, // the head drafts every stream of a shared round in one batch
+     head_trees: bool = false, // the head drafts trees of lanes (DraftRequest.lanes) and holds them
+     lane_costs: []const Cost = &.{}, // a lone stream's window ms by rows, up to its widest tree (timed at load)
++    turn_all: bool = false, // select streams by one reserved row each instead of base_width, so allocate can share batch_rows across more streams
+ };
+ 
+ pub const Config = struct {
+@@ -71,6 +72,7 @@ pub const Config = struct {
+     mtp_step_ms: f64,
+     enter_match: i64 = 8, // matching tokens a copy needs (rejects coincidental indentation)
+     copy_rate: f64 = 0.94, // a copied token's chance of landing in allocation
++    turn_all: bool = false, // Model.turn_all
+     k: Constants = .{},
+ 
+     pub fn init(gpa: Allocator, m: Model, max_rows: u32, max_draft: u32) !Config {
+@@ -132,6 +134,7 @@ pub const Config = struct {
+             .draft_cal = m.draft_cal,
+             .cal_log = m.cal_log,
+             .copy_proposals = m.copy_proposals,
++            .turn_all = m.turn_all,
+         };
+     }
+ 
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 97e6e97..21b5fc4 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -291,7 +291,11 @@ pub const Engine = struct {
+         var rows: u64 = 0;
+         for (order) |i| {
+             const s = live[i];
+-            const need: u64 = if (s.drafts) @min(@min(e.cfg.base_width, e.cfg.batch_rows), 1 + s.force.items.len) else 1;
++            const need: u64 = if (s.drafts) blk: {
++                const one = 1 + s.force.items.len;
++                if (e.cfg.turn_all) break :blk @min(one, e.cfg.batch_rows);
++                break :blk @min(@min(e.cfg.base_width, e.cfg.batch_rows), one);
++            } else 1;
+             if (chosen.items.len == e.cfg.batch_streams or (chosen.items.len > 0 and rows + need > e.cfg.batch_rows)) break;
+             try chosen.append(a, i);
+             rows += need;
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index b660d5b..934b1e5 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -532,6 +532,7 @@ pub const Lanes = struct {
+     draft_cal: f64 = 0.0, // TF_DS_T25_DRAFT_CAL: the weight of a round in each stream's draft-survival calibration (0: off)
+     cal_log: u32 = 0, // TF_DS_T25_CAL_LOG: every n-th calibrated verify of a stream prints to stderr (0: off)
+     no_copies: bool = false, // TF_DS_NO_COPIES=1: a drafted stream proposes no suffix-lookup copy windows
++    turn_all: bool = false, // TF_DS_DECODE_TURN_ALL=1: reserve one row a stream in takeTurns so more streams share a round
+     drawn: [ring]u32 = undefined,
+     next: u64 = 0,
+     snaps: std.ArrayList(*Snap) = .empty, // kept prompt states, oldest first
+@@ -615,6 +616,7 @@ pub const Lanes = struct {
+             .shared_costs = self.sc[0..self.m.eng.round_rows],
+             .draft_probabilities = drafting,
+             .draft_streams = drafting,
++            .turn_all = self.turn_all,
+         };
+     }
+ 
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+index 4501ce8..8e69e95 100644
+--- a/zig/src/families/dsv41/native.zig
++++ b/zig/src/families/dsv41/native.zig
+@@ -287,6 +287,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     st.lanes.draft_cal = if (getenv("TF_DS_T25_DRAFT_CAL")) |v| lanes_mod.parseCalWeight(v) catch return error.BadDraftCal else 0.0;
+     st.lanes.cal_log = if (getenv("TF_DS_T25_CAL_LOG")) |v| std.fmt.parseInt(u32, std.mem.trim(u8, v, " "), 10) catch return error.BadCalLog else 0;
+     st.lanes.no_copies = if (getenv("TF_DS_NO_COPIES")) |v| !std.mem.eql(u8, v, "0") else false;
++    st.lanes.turn_all = if (getenv("TF_DS_DECODE_TURN_ALL")) |v| !std.mem.eql(u8, v, "0") else false;
+     if (getenv("TF_DS_PASS_ROWS")) |t| st.lanes.pass_rows = try passRows(t);
+     if (getenv("TF_DS_PASS_FROM")) |t| st.lanes.pass_from = std.fmt.parseInt(usize, t, 10) catch return error.BadPassRows;
+     // a vision checkpoint's tower on this rank, from the kit's vision/ (torch's attention cubin, the routing bias)
