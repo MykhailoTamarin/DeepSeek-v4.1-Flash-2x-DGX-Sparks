@@ -114,7 +114,7 @@ that can freeze a Spark; see [Memory and safety](memory-and-safety.md)).
 
 Final integration branch `perf/ds41-overnight-adopted` (from `develop-1214` at `1b143ea`; `develop-1214`
 untouched) adds one consolidated patch, `0090-dsv41-profile-engram-aio.patch`:
-- `0109`-style profile diagnostics: suppress `PhaseTimer` marks during CUDA graph capture (no more rank-1
+- Profile diagnostics: suppress `PhaseTimer` marks during CUDA graph capture (no more rank-1
   `cuEventSynchronize`/`follow_refused` errors), profile-only prefill Engram `wait`/`apply` and follower
   `engram_decode_ms`/`engram_upload_ms` timers; no normal-path behavior.
 - Engram prompt AIO/LEAD threshold: `TF_DS_ENGRAM_AIO_FROM` (default 70,000 tokens) makes prompts at or above it read
