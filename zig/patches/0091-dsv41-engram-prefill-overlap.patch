@@ -1,0 +1,351 @@
+diff --git a/zig/src/families/dsv41/engram_lead.zig b/zig/src/families/dsv41/engram_lead.zig
+index 11c8c08..59bd93c 100644
+--- a/zig/src/families/dsv41/engram_lead.zig
++++ b/zig/src/families/dsv41/engram_lead.zig
+@@ -16,6 +16,8 @@ pub fn enabled(v: ?[]const u8) bool {
+ /// The layers' readers: fillChunk calls begin at a chunk's start, then before and after around each Engram layer.
+ pub const Lead = struct {
+     threads: [2]?std.Thread = .{ null, null },
++    // TF_DS_ENGRAM_DBLBUF: per layer j and slot s (0/1), the reader of that slot's chunk
++    threads2: [2][2]?std.Thread = .{ .{ null, null }, .{ null, null } },
+ 
+     /// Layer j's read of the chunk at [start, start + n) on its thread; when the spawn fails the layer reads its own.
+     fn spawn(ld: *Lead, eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize) void {
+@@ -32,9 +34,18 @@ pub const Lead = struct {
+         ld.threads[j] = null;
+     }
+ 
++    fn join2(ld: *Lead, j: usize, slot: usize) void {
++        if (ld.threads2[j][slot]) |th| th.join();
++        ld.threads2[j][slot] = null;
++    }
++
+     /// Every read done, before the prompt changes or a round runs; rows already read stay this prompt's.
+     pub fn joinAll(ld: *Lead) void {
+-        for (0..ld.threads.len) |j| ld.join(j);
++        for (0..ld.threads.len) |j| {
++            ld.join(j);
++            ld.join2(j, 0);
++            ld.join2(j, 1);
++        }
+     }
+ 
+     /// A new prompt (fillBegin): every read done, and no row read for another prompt is taken, even at its positions.
+@@ -44,6 +55,13 @@ pub const Lead = struct {
+         eh.lead_n = @splat(0);
+         eh.lead_ready = @splat(false);
+         eh.lead_err = @splat(null);
++        for (0..2) |j| for (0..2) |slot| {
++            eh.lead2_start[j][slot] = std.math.maxInt(usize);
++            eh.lead2_n[j][slot] = 0;
++            eh.lead2_ready[j][slot] = false;
++            eh.lead2_err[j][slot] = null;
++        };
++        eh.lead2_cur = .{ 0, 0 };
+     }
+ 
+     fn mine(eh: *const EngramHost, j: usize, start: usize, n: usize) bool {
+@@ -79,6 +97,104 @@ pub const Lead = struct {
+         // layer j's buffers are free: its rows went up from pageable memory, which the copy stages before returning
+         if (next) |nx| ld.spawn(eh, c, nx, start + n, nn, j);
+     }
++
++    fn covered2(ld: *const Lead, eh: *const EngramHost, j: usize, slot: usize, start: usize, n: usize) bool {
++        return eh.lead2_start[j][slot] == start and eh.lead2_n[j][slot] >= n and (ld.threads2[j][slot] != null or eh.lead2_ready[j][slot]);
++    }
++
++    fn findSlot2(eh: *const EngramHost, j: usize, start: usize, n: usize) ?usize {
++        for (0..2) |slot| {
++            if (eh.lead2_start[j][slot] == start and eh.lead2_n[j][slot] >= n) return slot;
++        }
++        return null;
++    }
++
++    fn spawn2(ld: *Lead, eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize, slot: usize) void {
++        ld.join2(j, slot);
++        eh.lead2_start[j][slot] = start;
++        eh.lead2_n[j][slot] = n;
++        eh.lead2_ready[j][slot] = false;
++        eh.lead2_err[j][slot] = null;
++        ld.threads2[j][slot] = std.Thread.spawn(.{}, read2, .{ eh, c, seq, start, n, j, slot }) catch null;
++    }
++
++    /// TF_DS_ENGRAM_DBLBUF: a chunk's start. The current chunk is covered in one slot (starting it late when it is not),
++    /// and the next chunk (`full`, `next_rows`) starts in the other slot without waiting for the current chunk's
++    /// layers to consume its rows. Both slots' readers may run at once.
++    pub fn begin2(ld: *Lead, eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, full: []const i32, next_rows: usize) void {
++        const ne = @min(2, c.engram_layers.slice().len);
++        for (0..ne) |j| {
++            var cur: usize = undefined;
++            if (findSlot2(eh, j, start, n)) |slot| {
++                cur = slot;
++            } else {
++                var pick: ?usize = null;
++                for (0..2) |slot| {
++                    const busy = ld.threads2[j][slot] != null;
++                    const future = eh.lead2_start[j][slot] > start;
++                    if (!busy and !future) {
++                        pick = slot;
++                        break;
++                    }
++                }
++                if (pick == null) {
++                    ld.join2(j, 0);
++                    ld.join2(j, 1);
++                    for (0..2) |slot| {
++                        eh.lead2_start[j][slot] = std.math.maxInt(usize);
++                        eh.lead2_n[j][slot] = 0;
++                        eh.lead2_ready[j][slot] = false;
++                        eh.lead2_err[j][slot] = null;
++                    }
++                    pick = 0;
++                }
++                cur = pick.?;
++                eh.lead_late += 1;
++                ld.spawn2(eh, c, seq, start, n, j, cur);
++            }
++            eh.lead2_cur[j] = cur;
++            if (full.len > start + n and next_rows > 0) {
++                const nstart = start + n;
++                const nn = @min(next_rows, full.len - nstart);
++                const other = 1 - cur;
++                if (nn > 0 and !covered2(ld, eh, j, other, nstart, nn)) {
++                    const busy = ld.threads2[j][other] != null;
++                    const future = eh.lead2_start[j][other] > start and !(eh.lead2_start[j][other] == nstart and eh.lead2_n[j][other] >= nn);
++                    if (!busy and !future) ld.spawn2(eh, c, full[0 .. nstart + nn], nstart, nn, j, other);
++                }
++            }
++        }
++    }
++
++    /// TF_DS_ENGRAM_DBLBUF: before layer j of the chunk, its slot's reader joined and its error returned.
++    pub fn before2(ld: *Lead, eh: *EngramHost, j: usize, start: usize, n: usize) !void {
++        const slot = findSlot2(eh, j, start, n) orelse return;
++        ld.join2(j, slot);
++        eh.lead2_cur[j] = slot;
++        if (eh.lead2_start[j][slot] == start and eh.lead2_n[j][slot] >= n) if (eh.lead2_err[j][slot]) |err| return err;
++    }
++
++    /// TF_DS_ENGRAM_DBLBUF: after layer j, its slot is free: start the chunk two chunks ahead in it when there is one.
++    pub fn after2(ld: *Lead, eh: *EngramHost, c: *const Config, start: usize, n: usize, j: usize, full: []const i32, next_rows: usize) void {
++        const cur = eh.lead2_cur[j];
++        ld.join2(j, cur);
++        const next_start = start + n;
++        if (full.len > next_start and next_rows > 0) {
++            const nn = @min(next_rows, full.len - next_start);
++            const next2 = next_start + nn;
++            if (nn > 0 and full.len > next2) {
++                const nn2 = @min(next_rows, full.len - next2);
++                if (nn2 > 0) {
++                    ld.spawn2(eh, c, full[0 .. next2 + nn2], next2, nn2, j, cur);
++                    return;
++                }
++            }
++        }
++        eh.lead2_start[j][cur] = std.math.maxInt(usize);
++        eh.lead2_n[j][cur] = 0;
++        eh.lead2_ready[j][cur] = false;
++        eh.lead2_err[j][cur] = null;
++    }
+ };
+ 
+ /// Lead's reader of layer j: the chunk's rows into ahead_rows[j] as engramRows reads them; errors land in lead_err[j].
+@@ -88,6 +204,30 @@ fn read(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: us
+     };
+ }
+ 
++/// TF_DS_ENGRAM_DBLBUF's reader of layer j into slot `slot`; errors land in lead2_err[j][slot].
++fn read2(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize, slot: usize) void {
++    read3(eh, c, seq, start, n, j, slot) catch |err| {
++        eh.lead2_err[j][slot] = prompt.rankFault(err);
++    };
++}
++
++fn read3(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize, slot: usize) !void {
++    const t = eh.tables.layers.get(@intCast(c.engram_layers.slice()[j])) orelse return error.MissingEngramTable;
++    const ring = eh.lead_ring[j] orelse return error.NoEngramRing;
++    const cols = eh.hasher.cols();
++    const k = eh.hi - eh.lo;
++    const hs = eh.lead2_hashes[j][slot][0 .. n * eh.hasher.layers * cols];
++    eh.hasher.hashes(seq, start, n, hs);
++    var plan: prompt.EngramDedupPlan = undefined;
++    prompt.engramDedupPlan(eh.hasher, seq, start, n, &plan);
++    engram_dedup.fillIds(&plan, hs, eh.hasher.layers, cols, eh.lo, k, j, eh.lead2_flat[j][slot]);
++    const m = engram_dedup.fetchRows(&plan, n, k);
++    try prompt.aioGather(ring, t, eh.lead2_flat[j][slot][0..m], eh.lead2_w[j][slot][0 .. m * t.row_w], eh.lead2_s[j][slot][0 .. m * t.row_s]);
++    engram.decodeRows(eh.lead2_w[j][slot][0 .. m * t.row_w], eh.lead2_s[j][slot][0 .. m * t.row_s], eh.lead2_rows[j][slot][0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
++    engram_dedup.expandDecoded(&plan, eh.lead2_rows[j][slot], k, t.row_w);
++    eh.lead2_ready[j][slot] = true;
++}
++
+ fn read1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usize, n: usize, j: usize) !void {
+     const t = eh.tables.layers.get(@intCast(c.engram_layers.slice()[j])) orelse return error.MissingEngramTable;
+     const ring = eh.lead_ring[j] orelse return error.NoEngramRing;
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index 6e5ec15..ab8a2a2 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -526,6 +526,10 @@ pub const Model = struct {
+                 if (m.paio) |ring| {
+                     m.paio2 = try engram_aio.Aio.init(gpa, io, 4096);
+                     try m.eh.?.useLead(a, chunk_rows, .{ ring, m.paio2.? });
++                    if (std.c.getenv("TF_DS_ENGRAM_DBLBUF")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
++                        try m.eh.?.useLead2(a, chunk_rows, .{ ring, m.paio2.? });
++                        std.log.info("engram-lead: double-buffered prefetch on (rank {d})", .{o.rank});
++                    };
+                     std.log.info("engram-lead: on (rank {d}): each Engram layer's prompt rows read a chunk ahead", .{o.rank});
+                 } else std.log.warn("engram-lead: off (rank {d}): it needs the Engram AIO (TF_DS_ENGRAM_AIO=1; rank 1: --aio 1)", .{o.rank});
+             }
+@@ -1410,7 +1414,10 @@ pub const Model = struct {
+             }
+             // TF_DS_ENGRAM_LEAD: each layer's rows come from its own reader (engram_lead.zig), not the read-ahead below
+             if (eh.lead_on and eh.prompt_aio) {
+-                m.lead.begin(eh, c, seq, start, n);
++                if (eh.lead2_on) {
++                    const full = if (m.fill_seq.len >= start + n and m.fill_seq.ptr == seq.ptr) m.fill_seq else seq;
++                    m.lead.begin2(eh, c, seq, start, n, full, m.next_rows);
++                } else m.lead.begin(eh, c, seq, start, n);
+                 break :ref;
+             }
+             if (ahead != null and (eh.ahead_start != start or eh.ahead_n < n)) {
+@@ -1446,6 +1453,7 @@ pub const Model = struct {
+         const replay = rs.args.replay;
+         const pt = m.ptimer;
+         const taps = m.dr != null;
++        const full = if (m.fill_seq.len >= start + n and m.fill_seq.ptr == seq.ptr) m.fill_seq else seq;
+         for (lo..hi) |li| {
+             if (li == c.layers / 2) {
+                 if (!try prompt.replayCut(e, ch, &m.view, &rs.shared, li, replay, m.host_pos)) {
+@@ -1471,17 +1479,23 @@ pub const Model = struct {
+                 }
+                 if (eh.ahead_err) |err| return err;
+                 const j = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(li)).?;
+-                if (eh.lead_on and eh.prompt_aio) try m.lead.before(eh, j, start, n); // (TF_DS_ENGRAM_LEAD: this layer's reader)
++                if (eh.lead_on and eh.prompt_aio) {
++                    if (eh.lead2_on) try m.lead.before2(eh, j, start, n) else try m.lead.before(eh, j, start, n);
++                }
+                 if (prof_eh) eh.p_wait += m.now() - t_wait;
+                 const t_apply = if (prof_eh) m.now() else 0;
+                 try prompt.engramApply(e, ch, eh, li, seq);
+                 if (prof_eh) eh.p_apply += m.now() - t_apply;
+                 const ne = @min(2, c.engram_layers.slice().len);
+                 if (eh.lead_on and eh.prompt_aio) {
+-                    // this layer's rows of the next chunk from now, a whole chunk ahead of their layer
+-                    const more = m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr;
+-                    const nn = if (more) @min(chunk_rows, m.fill_seq.len - start - n) else 0;
+-                    m.lead.after(eh, c, seq, start, n, j, if (more) m.fill_seq[0 .. start + n + nn] else null, nn);
++                    if (eh.lead2_on) {
++                        m.lead.after2(eh, c, start, n, j, full, m.next_rows);
++                    } else {
++                        // this layer's rows of the next chunk from now, a whole chunk ahead of their layer
++                        const more = m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr;
++                        const nn = if (more) @min(chunk_rows, m.fill_seq.len - start - n) else 0;
++                        m.lead.after(eh, c, seq, start, n, j, if (more) m.fill_seq[0 .. start + n + nn] else null, nn);
++                    }
+                 } else if (j + 1 < ne) {
+                     if (!eh.ahead_ready[j + 1])
+                         rs.ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, j + 1 }) catch null;
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index 5954044..4f57984 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -1705,6 +1705,21 @@ pub const EngramHost = struct {
+     lead_ready: [2]bool = .{ false, false },
+     lead_err: [2]?anyerror = .{ null, null },
+     lead_late: u64 = 0, // reads that started at their own chunk, with no lead
++    // TF_DS_ENGRAM_DBLBUF=1 (engram_lead.zig): two slots a layer, so the next chunk's read can start before this
++    // chunk's rows are consumed (and the following chunk's read once they are). Slot 0 and slot 1 each carry their
++    // own rows, scales, decoded rows, ids and hash buffer.
++    lead2_on: bool = false,
++    lead2_w: [2][2][]u8 = .{ .{ &.{}, &.{} }, .{ &.{}, &.{} } },
++    lead2_s: [2][2][]u8 = .{ .{ &.{}, &.{} }, .{ &.{}, &.{} } },
++    lead2_rows: [2][2][]u16 = .{ .{ &.{}, &.{} }, .{ &.{}, &.{} } },
++    lead2_flat: [2][2][]i64 = .{ .{ &.{}, &.{} }, .{ &.{}, &.{} } },
++    lead2_hashes: [2][2][]i64 = .{ .{ &.{}, &.{} }, .{ &.{}, &.{} } },
++    lead2_start: [2][2]usize = .{ .{ std.math.maxInt(usize), std.math.maxInt(usize) }, .{ std.math.maxInt(usize), std.math.maxInt(usize) } },
++    lead2_n: [2][2]usize = .{ .{ 0, 0 }, .{ 0, 0 } },
++    lead2_ready: [2][2]bool = .{ .{ false, false }, .{ false, false } },
++    lead2_err: [2][2]?anyerror = .{ .{ null, null }, .{ null, null } },
++    lead2_cur: [2]usize = .{ 0, 0 },
++    engram_ids: [2]u16 = .{ 0, 0 },
+     // a profile's prompt Engram split (ns summed, the stream synchronized at each cut): the rows ready on the host,
+     // their upload, the projection, the quarters' exchange, the sum and gate
+     p_rows: u64 = 0,
+@@ -1743,7 +1758,9 @@ pub const EngramHost = struct {
+         var as: [2][]u8 = .{ &.{}, &.{} };
+         var ar: [2][]u16 = .{ &.{}, &.{} };
+         var af: [2][]i64 = .{ &.{}, &.{} };
++        var ids: [2]u16 = .{ 0, 0 };
+         for (0..@min(2, c.engram_layers.slice().len)) |j| {
++            ids[j] = c.engram_layers.slice()[j];
+             const tj = tables.layers.get(@intCast(c.engram_layers.slice()[j])) orelse return error.MissingEngramTable;
+             aw[j] = try gpa.alloc(u8, cap * k * tj.row_w);
+             as[j] = try gpa.alloc(u8, cap * k * tj.row_s);
+@@ -1755,6 +1772,7 @@ pub const EngramHost = struct {
+             .ahead_s = as,
+             .ahead_rows = ar,
+             .ahead_flat = af,
++            .engram_ids = ids,
+             .hasher = hasher,
+             .tables = tables,
+             .pool = pool,
+@@ -1775,6 +1793,28 @@ pub const EngramHost = struct {
+         eh.lead_ring = .{ rings[0], rings[1] };
+         eh.lead_on = true;
+     }
++
++    /// TF_DS_ENGRAM_DBLBUF=1 with TF_DS_ENGRAM_LEAD=1: two buffers per layer, so a layer's next chunk's read can run
++    /// while the current chunk's rows are still needed, and the following chunk's read starts as soon as the current
++    /// slot is consumed. Allocates both slots (the ordinary LEAD fields are unused while this is on).
++    pub fn useLead2(eh: *EngramHost, gpa: std.mem.Allocator, cap: usize, rings: [2]*engram_aio.Aio) !void {
++        const cols = eh.hasher.cols();
++        const k = eh.hi - eh.lo;
++        const nlayers = @min(2, eh.hasher.layers);
++        for (0..nlayers) |j| {
++            const tj = eh.tables.layers.get(@intCast(eh.engram_ids[j])) orelse return error.MissingEngramTable;
++            for (0..2) |slot| {
++                eh.lead2_w[j][slot] = try gpa.alloc(u8, cap * k * tj.row_w);
++                eh.lead2_s[j][slot] = try gpa.alloc(u8, cap * k * tj.row_s);
++                eh.lead2_rows[j][slot] = try gpa.alloc(u16, cap * k * tj.row_w);
++                eh.lead2_flat[j][slot] = try gpa.alloc(i64, cap * k);
++                eh.lead2_hashes[j][slot] = try gpa.alloc(i64, cap * eh.hasher.layers * cols);
++            }
++        }
++        eh.lead_ring = .{ rings[0], rings[1] };
++        eh.lead_on = true;
++        eh.lead2_on = true;
++    }
+ };
+ 
+ /// A prompt chunk's Engram layer j rows ahead of its layer, on a thread of the caller's while the GPU runs the layers
+@@ -1838,6 +1878,15 @@ pub fn engramRows(eh: *EngramHost, l: usize, t: engram_io.Table, seq: []const i3
+     const k = eh.hi - eh.lo;
+     const m = n * k;
+     const lead = eh.lead_on and eh.prompt_aio and l < 2;
++    if (eh.lead2_on and l < 2) {
++        for (0..2) |slot| {
++            if (eh.lead2_start[l][slot] == start and eh.lead2_n[l][slot] >= n and eh.lead2_ready[l][slot]) {
++                eh.lead2_ready[l][slot] = false;
++                eh.lead2_cur[l] = slot;
++                return eh.lead2_rows[l][slot][0 .. m * t.row_w];
++            }
++        }
++    }
+     if (lead) {
+         if (eh.lead_ready[l] and eh.lead_start[l] == start and eh.lead_n[l] == n) {
+             eh.lead_ready[l] = false;
+@@ -1995,10 +2044,11 @@ fn lap(e: *const Engine, eh: *const EngramHost, t: *u64) u64 {
+ }
+ 
+ /// A chunk's rows `ids` of table `t` by AIO (the pool's bytes, at ~0.07 s for 24,576 rows where the pool's preads take
+-/// ~0.5 s on one GB10): batches of a quarter of the ring's slots (two reads a row), all submitted (a submit reaps while the
+-/// ring is full), then waited for in order.
++/// ~0.5 s on one GB10): half the ring's slots a batch (a packed shard reads one slot a row, a safetensors table two),
++/// all submitted (a submit reaps while the ring is full), then waited for in order. Half the ring leaves the other
++/// half free for a second concurrent gather on the same layer ring (TF_DS_ENGRAM_DBLBUF).
+ pub fn aioGather(aio: *engram_aio.Aio, t: engram_io.Table, ids: []const i64, out_w: []u8, out_s: []u8) !void {
+-    const per = @max(aio.slots / 4, 1);
++    const per = if (t.is_packed) @max(aio.slots / 2, 1) else @max(aio.slots / 4, 1);
+     var batch: [64]u64 = undefined;
+     var nb: usize = 0;
+     var at: usize = 0;
