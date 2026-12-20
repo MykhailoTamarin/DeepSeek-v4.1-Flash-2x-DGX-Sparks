@@ -181,7 +181,13 @@ PREFETCH="${PREFETCH:-1}"
 # HelloTianxu's E-ENGRAM-01). Measured on this pair 2026-12-10 (image e67936a3ac59, 2,190/2,184 MHz, A/B in both
 # orders): 0 is +3.3 % cold prefill at 128K (43.14 s vs 44.57 s), +4-7 % at 8K, flat memory and KV; I/O path only,
 # output bits unaffected. Upstream's +19.5 % came off a much slower baseline. Details in CHANGELOG 12-10.
-ENGRAM_AIO="${ENGRAM_AIO:-0}"
+ENGRAM_AIO="${ENGRAM_AIO:-1}"
+# zig/patches/0091 + base engine TF_DS_ENGRAM_LEAD: long prompts (>= 98,304 tokens) read each Engram layer a chunk
+# ahead on its own AIO ring; short prompts keep the reader pool (0091's threshold). Requires ENGRAM_AIO=1; forwarded raw.
+export TF_DS_ENGRAM_LEAD="${TF_DS_ENGRAM_LEAD:-1}"
+# Prompts below this many tokens keep the reader pool: 70,000 separates 64K (65.5K tokens) from 128K (131K) in the
+# sparkDash runs (the engine's threshold default is 98,304; this recipe pins the measured boundary).
+export TF_DS_ENGRAM_AIO_FROM="${TF_DS_ENGRAM_AIO_FROM:-70000}"
 # TF_DS_REPLAY_FLOOR=1 is the family's served setting: a last prompt chunk of 16 rows or fewer reads its window from the
 # replay cut, not from the previous request's keys. It goes to both ranks.
 REPLAY_FLOOR="${REPLAY_FLOOR:-1}"

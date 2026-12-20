@@ -1,0 +1,144 @@
+diff --git a/zig/src/families/dsv41/lanes_main.zig b/zig/src/families/dsv41/lanes_main.zig
+index 46a1530..2e46f0f 100644
+--- a/zig/src/families/dsv41/lanes_main.zig
++++ b/zig/src/families/dsv41/lanes_main.zig
+@@ -237,9 +237,9 @@ pub fn main(init: std.process.Init) !u8 {
+             w.print("{{\"rank\": {d}, \"follow_profile\": {{\"rounds\": {d}, \"enqueue_ms\": {d:.2}, \"forward_ms\": {d:.2}", .{ o.rank, fp.rounds, @as(f64, @floatFromInt(fp.enqueue)) / r / 1e6, @as(f64, @floatFromInt(fp.forward)) / r / 1e6 }) catch {};
+             if (m.eh) |eh| if (eh.p_calls > 0) {
+                 const pc: f64 = @floatFromInt(eh.p_calls);
+-                w.print(", \"prefill_engram_ms\": {{\"calls\": {d}, \"rows\": {d:.2}, \"upload\": {d:.2}, \"mm\": {d:.2}, \"exchange\": {d:.2}, \"gate\": {d:.2}}}", .{ eh.p_calls, @as(f64, @floatFromInt(eh.p_rows)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_upload)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_mm)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_x)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_gate)) / pc / 1e6 }) catch {};
++                w.print(", \"prefill_engram_ms\": {{\"calls\": {d}, \"rows\": {d:.2}, \"upload\": {d:.2}, \"mm\": {d:.2}, \"exchange\": {d:.2}, \"gate\": {d:.2}, \"wait\": {d:.2}, \"apply\": {d:.2}}}", .{ eh.p_calls, @as(f64, @floatFromInt(eh.p_rows)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_upload)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_mm)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_x)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_gate)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_wait)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_apply)) / pc / 1e6 }) catch {};
+             };
+-            if (m.eh) |eh| w.print(", \"engram_read_ms\": {d:.3}, \"engram_hash_ms\": {d:.3}", .{ @as(f64, @floatFromInt(eh.t_read)) / r / 1e6, @as(f64, @floatFromInt(eh.t_hash)) / r / 1e6 }) catch {};
++            if (m.eh) |eh| w.print(", \"engram_read_ms\": {d:.3}, \"engram_hash_ms\": {d:.3}, \"engram_decode_ms\": {d:.3}, \"engram_upload_ms\": {d:.3}", .{ @as(f64, @floatFromInt(eh.t_read)) / r / 1e6, @as(f64, @floatFromInt(eh.t_hash)) / r / 1e6, @as(f64, @floatFromInt(eh.t_decode)) / r / 1e6, @as(f64, @floatFromInt(eh.t_upload)) / r / 1e6 }) catch {};
+             w.print("}}}}\n", .{}) catch {};
+             printClock(w, o.rank, m) catch {};
+             printKvShard(w, o.rank, m) catch {};
+@@ -426,7 +426,7 @@ pub fn main(init: std.process.Init) !u8 {
+         try printPrune(w, 0, m);
+         if (m.eh) |eh| if (eh.p_calls > 0) {
+             const pc: f64 = @floatFromInt(eh.p_calls);
+-            try w.print("{{\"rank\": 0, \"prefill_engram_ms\": {{\"calls\": {d}, \"rows\": {d:.2}, \"upload\": {d:.2}, \"mm\": {d:.2}, \"exchange\": {d:.2}, \"gate\": {d:.2}}}}}\n", .{ eh.p_calls, @as(f64, @floatFromInt(eh.p_rows)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_upload)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_mm)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_x)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_gate)) / pc / 1e6 });
++            try w.print("{{\"rank\": 0, \"prefill_engram_ms\": {{\"calls\": {d}, \"rows\": {d:.2}, \"upload\": {d:.2}, \"mm\": {d:.2}, \"exchange\": {d:.2}, \"gate\": {d:.2}, \"wait\": {d:.2}, \"apply\": {d:.2}}}}}\n", .{ eh.p_calls, @as(f64, @floatFromInt(eh.p_rows)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_upload)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_mm)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_x)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_gate)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_wait)) / pc / 1e6, @as(f64, @floatFromInt(eh.p_apply)) / pc / 1e6 });
+         };
+         if (m.ptimer) |tm| {
+             try w.print("{{\"rank\": 0, \"prefill_phases_ms\": {{", .{});
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index ce58a48..6e5ec15 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -8,6 +8,10 @@
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const Config = @import("config.zig").Config;
++
++/// Prompts at least this many tokens use the prompt AIO ring (and TF_DS_ENGRAM_LEAD when on); shorter prompts read on
++/// the reader pool, which is faster below it (sparkDash 4K-32K: pool +4..+11% over AIO).
++const prompt_aio_from_default: usize = 70000;
+ const rank_cache = @import("rank_cache.zig");
+ const weights = @import("weights.zig");
+ const prompt = @import("prompt.zig");
+@@ -1400,8 +1404,12 @@ pub const Model = struct {
+         m.ahead = null;
+         m.rs = .{ .live = true, .args = args };
+         if (m.eh) |*eh| ref: {
++            if (m.fill_seq.len != 0) {
++                const from = if (std.c.getenv("TF_DS_ENGRAM_AIO_FROM")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch prompt_aio_from_default else prompt_aio_from_default;
++                eh.prompt_aio = m.fill_seq.len >= from;
++            }
+             // TF_DS_ENGRAM_LEAD: each layer's rows come from its own reader (engram_lead.zig), not the read-ahead below
+-            if (eh.lead_on) {
++            if (eh.lead_on and eh.prompt_aio) {
+                 m.lead.begin(eh, c, seq, start, n);
+                 break :ref;
+             }
+@@ -1455,16 +1463,21 @@ pub const Model = struct {
+             }
+             if (e.w.layers[li].engram_wkv != null) {
+                 const eh = if (m.eh) |*x| x else return error.NoEngramTables;
++                const prof_eh = eh.io != null;
++                const t_wait = if (prof_eh) m.now() else 0;
+                 if (rs.ahead) |th| {
+                     th.join();
+                     rs.ahead = null;
+                 }
+                 if (eh.ahead_err) |err| return err;
+                 const j = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(li)).?;
+-                if (eh.lead_on) try m.lead.before(eh, j, start, n); // (TF_DS_ENGRAM_LEAD: this layer's reader)
++                if (eh.lead_on and eh.prompt_aio) try m.lead.before(eh, j, start, n); // (TF_DS_ENGRAM_LEAD: this layer's reader)
++                if (prof_eh) eh.p_wait += m.now() - t_wait;
++                const t_apply = if (prof_eh) m.now() else 0;
+                 try prompt.engramApply(e, ch, eh, li, seq);
++                if (prof_eh) eh.p_apply += m.now() - t_apply;
+                 const ne = @min(2, c.engram_layers.slice().len);
+-                if (eh.lead_on) {
++                if (eh.lead_on and eh.prompt_aio) {
+                     // this layer's rows of the next chunk from now, a whole chunk ahead of their layer
+                     const more = m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr;
+                     const nn = if (more) @min(chunk_rows, m.fill_seq.len - start - n) else 0;
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index 73281ad..5954044 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -1675,6 +1675,9 @@ pub const EngramHost = struct {
+     rows: []u16, // bf16 [cap, (hi - lo) * head_dim]
+     aio: ?*engram_aio.Aio = null, // a round's reads by Linux AIO on the tables' O_DIRECT descriptors (else the pool)
+     paio: ?*engram_aio.Aio = null, // a prompt chunk's reads the same way, on a ring of its own (else the pool)
++    // Long prompts (>= TF_DS_ENGRAM_AIO_FROM tokens, default 70,000) read their prompt rows by AIO/LEAD; short prompts
++    // keep the reader pool: AIO's per-chunk setup costs more than it saves below that (measured -4..-11% at 4K-32K).
++    prompt_aio: bool = true,
+     // the rounds' Engram host time (ns, summed; a profile reads it): hashing, the table reads, the decode, the upload
+     io: ?std.Io = null,
+     t_hash: u64 = 0,
+@@ -1709,6 +1712,8 @@ pub const EngramHost = struct {
+     p_mm: u64 = 0,
+     p_x: u64 = 0,
+     p_gate: u64 = 0,
++    p_wait: u64 = 0, // profile: host wait before engramApply (read-ahead join / lead.before)
++    p_apply: u64 = 0, // profile: wall time of engramApply itself
+     p_calls: u64 = 0,
+ 
+     pub fn init(gpa: std.mem.Allocator, c: *const Config, hasher: engram.Hasher, tables: *const engram_io.Tables, pool: *engram_io.Pool, rank: usize, world: usize, cap: usize) !EngramHost {
+@@ -1806,7 +1811,7 @@ fn engramAhead1(eh: *EngramHost, c: *const Config, seq: []const i32, start: usiz
+     engram_dedup.fillIds(&plan, eh.chunk_hashes, eh.hasher.layers, cols, eh.lo, k, j, eh.ahead_flat[j]);
+     const m = engram_dedup.fetchRows(&plan, n, k);
+     // by AIO on the prompt's ring when it is open (the main thread reads by it only after joining this one)
+-    if (eh.paio) |aio| try aioGather(aio, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]) else try eh.pool.gather(t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
++    if (eh.prompt_aio and eh.paio != null) try aioGather(eh.paio.?, t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]) else try eh.pool.gather(t, eh.ahead_flat[j][0..m], eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s]);
+     engram.decodeRows(eh.ahead_w[j][0 .. m * t.row_w], eh.ahead_s[j][0 .. m * t.row_s], eh.ahead_rows[j][0 .. m * t.row_w], m, t.row_w, t.row_s, 8);
+     engram_dedup.expandDecoded(&plan, eh.ahead_rows[j], k, t.row_w);
+     eh.ahead_ready[j] = true;
+@@ -1832,7 +1837,7 @@ pub fn engramRows(eh: *EngramHost, l: usize, t: engram_io.Table, seq: []const i3
+     const cols = eh.hasher.cols();
+     const k = eh.hi - eh.lo;
+     const m = n * k;
+-    const lead = eh.lead_on and l < 2;
++    const lead = eh.lead_on and eh.prompt_aio and l < 2;
+     if (lead) {
+         if (eh.lead_ready[l] and eh.lead_start[l] == start and eh.lead_n[l] == n) {
+             eh.lead_ready[l] = false;
+@@ -1848,7 +1853,7 @@ pub fn engramRows(eh: *EngramHost, l: usize, t: engram_io.Table, seq: []const i3
+     engram_dedup.fillIds(&plan, eh.hashes, eh.hasher.layers, cols, eh.lo, k, l, eh.flat);
+     const mr = engram_dedup.fetchRows(&plan, n, k);
+     // (TF_DS_ENGRAM_LEAD: on this layer's ring, its reader joined; the other layer's may be reading on its own)
+-    const ring = if (lead) eh.lead_ring[l] else eh.paio;
++    const ring = if (lead) eh.lead_ring[l] else if (eh.prompt_aio) eh.paio else null;
+     const read = if (ring) |aio| aioGather(aio, t, eh.flat[0..mr], eh.w[0 .. mr * t.row_w], eh.s[0 .. mr * t.row_s]) else eh.pool.gather(t, eh.flat[0..mr], eh.w[0 .. mr * t.row_w], eh.s[0 .. mr * t.row_s]);
+     read catch |err| return rankFault(err);
+     engram.decodeRows(eh.w[0 .. mr * t.row_w], eh.s[0 .. mr * t.row_s], eh.rows[0 .. mr * t.row_w], mr, t.row_w, t.row_s, 8); // the rows on 8 threads
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index 3996295..1a0c761 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -1459,6 +1459,11 @@ pub const Graphs = struct {
+         }
+         const start = cy.*;
+         try cuda.graph.beginCapture(e.s, .thread_local);
++        // PhaseTimer events cannot be recorded inside a stream capture (they become graph nodes and
++        // their handles are invalid to synchronize later); graph rounds are timed by the graph itself.
++        const saved_timer = rd.timer;
++        rd.timer = null;
++        defer rd.timer = saved_timer;
+         stretch(e, rd, ch, cs, rings, cy, li, end, null) catch |err| return endAbortedCapture(e, rd, err);
+         var graph = try cuda.graph.endCapture(e.s);
+         defer graph.deinit();
