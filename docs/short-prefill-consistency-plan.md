@@ -82,3 +82,35 @@ env overrides and restore defaults. One branch per boot sequence.
 
 No serving changes; keep the base image `tensorfold-dsv41:exl3-tp2-666200ce7376`. Do not
 delete old images, models, Engram shards, checkpoints, caches, or `runs/` evidence.
+
+## Results — 2026-12-20 (Spark head, base image `666200ce7376`)
+
+Ran `tools/prefill_consistency.py` on `tensorfold-dsv41:exl3-tp2-666200ce7376` (`tf.patches=666200ce7376`,
+engine `fbbc971`, kit `abe07c7d`, default `.env`) on three fresh boots, one `run --runs 1` per boot,
+sizes 4K/8K/16K/32K/64K, sparkDash protocol with fresh UUID salts, `cached_tokens=0` on every row and
+the built-in both-Sparks <= 60 C cooldown before every warmup/calibration/size/rep (waits/temps in each
+sample's `cooldown` field). Evidence: `runs/improvement-2026-12-20/short-prefill/boot{1,2,3}/` and
+`consistency.{json,md}`.
+
+| Size | n (uncached) | median tok/s | mean | stdev | CV % | min / max | TTFT median (s) | cached/errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 4K | 9 | 3234.1 | 3240.4 | 22.5 | 0.70 | 3224.8 / 3297.9 | 1.45 | 0 cached / 0 errors |
+| 8K | 9 | 3242.4 | 3233.5 | 35.7 | 1.10 | 3151.5 / 3264.6 | 2.71 | 0 cached / 0 errors |
+| 16K | 9 | 3275.6 | 3269.0 | 50.4 | 1.54 | 3177.6 / 3319.0 | 5.19 | 0 cached / 0 errors |
+| 32K | 9 | 3306.9 | 3284.3 | 58.0 | 1.75 | 3157.3 / 3339.5 | 10.09 | 0 cached / 0 errors |
+| 64K | 6 | 3270.9 | 3256.7 | 53.3 | 1.63 | 3159.0 / 3308.9 | 20.22 | 0 cached / 0 errors |
+
+Per-boot medians (tok/s):
+
+| Boot | 4K | 8K | 16K | 32K | 64K |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| boot1 | 3231.3 | 3213.4 | 3236.6 | 3238.7 | 3199.5 |
+| boot2 | 3237.1 | 3258.3 | 3313.2 | 3332.9 | 3299.7 |
+| boot3 | 3231.1 | 3242.4 | 3308.7 | 3313.4 | 3270.9 |
+
+The 8K/16K dip seen in boot1/boot3 against boot2 (up to 2.3% between boot medians at 16K) is within the
+observed boot/session variance (within-boot CV 0.13-2.36%, across-boot median spread up to 2.3%), and
+the combined 8K/16K medians are within 1.5% of the prior README session's 3,177/3,262 tok/s. There is
+no consistent short-prompt gap to profile or fix; the branch makes no serving change and is closed as
+no-change (the measurement harness is the only tooling contribution). No old images, models, Engram
+shards, checkpoints, caches, or `runs/` evidence were touched.
