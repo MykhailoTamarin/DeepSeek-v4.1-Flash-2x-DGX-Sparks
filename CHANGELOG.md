@@ -1,5 +1,39 @@
 # Changelog
 
+## 2026-12-20 — overnight performance branch integration (`perf/ds41-overnight-adopted`)
+
+Integration branch from `develop-1214` at `1b143ea` (`develop-1214` untouched), containing only the repeatable adopted
+changes from the four independent experiment branches. Host tests **23/23 steps, 652/652 tests**; patch series
+`0001`-`0090` applies cleanly to a fresh `fbbc971` checkout. Final image
+`tensorfold-dsv41:exl3-tp2-666200ce7376` runs on both Sparks; old images retained for rollback.
+
+- **Adopted `zig/patches/0090-dsv41-profile-engram-aio.patch`** (one consolidated patch from branches
+  `perf/ds41-profile-overlap` and `perf/ds41-prefill-knobs`, touching `lanes_main.zig`, `model.zig`, `prompt.zig`,
+  `round.zig`):
+  - Profile/diagnostics only: `PhaseTimer` marks are suppressed during CUDA graph capture, removing the rank-1
+    `cuEventSynchronize: CUDA_ERROR_INVALID_VALUE` / `follow_refused` errors; profile output adds
+    `prefill_engram_ms.wait/apply` and follower `engram_decode_ms`/`engram_upload_ms`. No normal-path behavior.
+  - Engram prompt reads: prompts >= `TF_DS_ENGRAM_AIO_FROM` tokens (default 70,000) read each Engram layer's prompt
+    rows on the AIO ring and with `TF_DS_ENGRAM_LEAD=1` a chunk ahead; shorter prompts keep the reader pool. Recipe
+    defaults `ENGRAM_AIO=1`, `TF_DS_ENGRAM_LEAD=1`, `TF_DS_ENGRAM_AIO_FROM=70000` in `scripts/config.sh` and
+    `.env.example`. Rationale (sparkDash prefill sweep, cooldown, fresh salts): `ENGRAM_AIO=1 + LEAD=1` gave 128K
+    +2.1% / 256K +3.7% in A/B/A but unconditional AIO/LEAD cost 4-11% at 4K-32K; the threshold keeps 4K-64K at
+    baseline while 128K/256K gain (+0.3/+0.4/+1.0/+2.4% in the branch screen; final full run 128K 3,135.8, 256K
+    2,993.9 tok/s, TTFT 42.00/87.76 s).
+- **Final gates** (`runs/perf-followup-2026-12-19/` on Spark head): boot OK on both ranks, 2× `engram wkv: quantized`,
+  `engram-lead: on`, no memguard/stall/pair-broken/DISABLED/NCCL/OOM. `smoke.py` OK, `validate.py` 8/8,
+  `toolcheck.py` OK, `needle.py` CORRECT (194,871 tok, 63.9 s), `tool_choice: none` (prompt 5854 = auto, no
+  tool_calls, repeat cached 4096), live streamed tool call valid, fixed greedy hashes match `79b...` (6/6; one short
+  case is run-to-run nondeterministic on the base image too). Full sparkDash run (<=60 °C gate before every step, 110
+  waits): decode prose t0 73.7/109.8/132.3/157.0, prose t0.7 thinking 61.5/84.2/100.1/113.2, code t0
+  117.4/149.6/166.0/162.4, code t0.7 thinking 67.1/95.0/110.5/122.2 aggregate tok/s x1-x4; prefill 4K/8K/16K/32K/
+  64K/128K/256K 3,256.2/3,177.1/3,262.4/3,319.3/3,243.0/3,135.8/2,993.9 tok/s. README tables updated.
+- **Rejected (documented on their branches, not in integration):** pinned Engram row buffers (branch 1 `0091`;
+  removed the 23.7 ms host enqueue wait, throughput unchanged); draft scheduling knobs (branch 3 `0091`; no
+  repeatable win, `DRAFTS=0` reference quantified); exact-R Engram decode kernels (branch 4 `0092`; fixed-R round
+  times unchanged within noise, natural prompts flat). See `runs/perf-followup-2026-12-19/OVERNIGHT_REPORT.md`.
+
+
 ## 2026-12-19 — performance investigation (`perf/ds41-perf-investigations`)
 
 Branch `perf/ds41-perf-investigations`, forked from `develop-1214` at `9a6a8d5` (`develop-1214` is not modified).

@@ -27,23 +27,24 @@ Measured on one pair of **headless** Sparks (neither runs a desktop or GUI) serv
 (`Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` @ `8aa45ea4`), with both GPUs capped at 2,200 MHz,
 the configuration in [`.env.example`](.env.example) at the time of these runs: `CONTEXT=1048576`, `POOL=3276800`,
 `DISPLAY_KV_MIB=2032`, `PARALLEL=4`, `MAX_TOKENS=65536`, spill 64 GiB, FP8 MoE and dense projections on,
-`ENGRAM_WKV_FP8=1`, `TF_DS_ENGRAM_DEDUP=1`, `TF_DS_IDX_SPLIT=1`, `ENGRAM_AIO=0`, T25/T26/T27 off. Up to 4 streams,
-drafts on, real prose and code prompts, sparkDash's cells (5 reps each; reproduced on 2026-12-19 with
-`tools/sparkdash_bench.py` on the final image `tensorfold-dsv41:exl3-tp2-79b541ef974c`, waiting for both Sparks to cool
-to <=60 C before each measurement; BF16 Engram exchange `0089` on):
+`ENGRAM_WKV_FP8=1`, `TF_DS_ENGRAM_DEDUP=1`, `TF_DS_IDX_SPLIT=1`, `ENGRAM_AIO=1`, `TF_DS_ENGRAM_LEAD=1` (long prompts),
+`TF_DS_ENGRAM_AIO_FROM=70000`, T25/T26/T27 off. Up to 4 streams,
+drafts on, real prose and code prompts, sparkDash's cells (5 reps each; reproduced on 2026-12-20 with
+`tools/sparkdash_bench.py` on the final image `tensorfold-dsv41:exl3-tp2-666200ce7376`, waiting for both Sparks to cool
+to <=60 C before each measurement; BF16 Engram exchange `0089` and the `0090` profile/Engram AIO threshold on):
 
 | Decode, tok/s (aggregate, per stream, TTFT) | 1 stream | 2 streams | 3 streams | 4 streams |
 | --- | --- | --- | --- | --- |
-| Prose, temperature 0, thinking off, top_k 20 | 72.5 (TTFT 127 ms) | 110.2 total, 56.3 each (TTFT 227 ms) | 131.6 total, 44.9 each (TTFT 302 ms) | 157.5 total, 41.1 each (TTFT 376 ms) |
-| Prose, temperature 0.7, thinking on, top_k 20 | 61.9 (TTFT 203 ms) | 84.4 total, 44.9 each (TTFT 327 ms) | 100.6 total, 35.5 each (TTFT 434 ms) | 113.0 total, 29.7 each (TTFT 541 ms) |
-| Code, temperature 0, thinking off, top_k 20 | 118.3 (TTFT 193 ms) | 151.5 total, 77.2 each (TTFT 285 ms) | 166.7 total, 57.7 each (TTFT 401 ms) | 162.0 total, 43.1 each (TTFT 487 ms) |
-| Code, temperature 0.7, thinking on, top_k 20 | 67.6 (TTFT 259 ms) | 95.6 total, 52.2 each (TTFT 384 ms) | 111.1 total, 40.9 each (TTFT 515 ms) | 121.8 total, 33.5 each (TTFT 644 ms) |
+| Prose, temperature 0, thinking off, top_k 20 | 73.7 (TTFT 128 ms) | 109.8 total, 56.1 each (TTFT 229 ms) | 132.3 total, 45.1 each (TTFT 305 ms) | 157.0 total, 40.9 each (TTFT 379 ms) |
+| Prose, temperature 0.7, thinking on, top_k 20 | 61.5 (TTFT 206 ms) | 84.2 total, 44.9 each (TTFT 331 ms) | 100.1 total, 35.4 each (TTFT 438 ms) | 113.2 total, 29.8 each (TTFT 545 ms) |
+| Code, temperature 0, thinking off, top_k 20 | 117.4 (TTFT 195 ms) | 149.6 total, 76.2 each (TTFT 288 ms) | 166.0 total, 57.6 each (TTFT 404 ms) | 162.4 total, 43.4 each (TTFT 499 ms) |
+| Code, temperature 0.7, thinking on, top_k 20 | 67.1 (TTFT 262 ms) | 95.0 total, 52.0 each (TTFT 387 ms) | 110.5 total, 40.8 each (TTFT 523 ms) | 122.2 total, 33.6 each (TTFT 651 ms) |
 
 | Prefill, prompt tokens | 4K | 8K | 16K | 32K | 64K | 128K | 256K |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| tok/s | 3,240.3 | 3,242.9 | 3,316.3 | 3,327.1 | 3,245.9 | 3,087.7 | 2,920.1 |
-| TTFT | 1.45 s | 2.71 s | 5.12 s | 10.03 s | 20.37 s | 42.63 s | 89.95 s |
-| Prompt tokens counted | 4,116 | 8,208 | 16,402 | 32,788 | 65,554 | 131,094 | 262,162 |
+| tok/s | 3,256.2 | 3,177.1 | 3,262.4 | 3,319.3 | 3,243.0 | 3,135.8 | 2,993.9 |
+| TTFT | 1.46 s | 2.78 s | 5.22 s | 10.07 s | 20.41 s | 42.00 s | 87.76 s |
+| Prompt tokens counted | 4,113 | 8,210 | 16,405 | 32,786 | 65,556 | 131,090 | 262,163 |
 
 To reproduce these exact cells, run `python3 tools/sparkdash_bench.py` on the Spark head (stdlib only;
 source protocol: `MiaAI-Lab/sparkDash` commit `1a728d0`). It recreates sparkDash's decode cells (prose/code,
@@ -72,7 +73,12 @@ with the build/test plan in
 [AGENT.md](AGENT.md). `0089` keeps the Engram projection in BF16 and exchanges BF16 instead of FP32 across
 the ranks (bit-identical; prefill +2.0–2.6% in A/B/A, and the final full run above is +0.7–4.9% faster than
 the previous table at 4K–256K); the investigation is in
-[docs/perf-investigations.md](docs/perf-investigations.md). Every code or patch change must pass the host test
+[docs/perf-investigations.md](docs/perf-investigations.md). `0090` (profile/graph-timer diagnostics plus the Engram
+prompt AIO/LEAD threshold) keeps short prompts on the reader pool and reads long prompts (>= 70,000 tokens,
+`TF_DS_ENGRAM_AIO_FROM`) with AIO/`TF_DS_ENGRAM_LEAD` a chunk ahead: 128K +1.6% and 256K +2.5% in the final full run
+(256K TTFT 89.95 -> 87.76 s), with 4K-64K and decode within run-to-run noise; details in
+[docs/perf-followup-plan.md](docs/perf-followup-plan.md) and [docs/prefill-knob-sweep-plan.md](docs/prefill-knob-sweep-plan.md).
+Every code or patch change must pass the host test
 suite 100% before merge — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Requirements

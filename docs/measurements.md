@@ -108,3 +108,31 @@ What is **not** checked: video input (`tools/validate.py` skips it where PyAV is
 less memory to spare; days of uptime; the spill tier and KV sharding on the current image (both are off in the deployment it was
 checked in); and the engine's behaviour at the memory floor under heavy concurrent long prompts (the watchdog exists because
 that can freeze a Spark; see [Memory and safety](memory-and-safety.md)).
+
+
+## 2026-12-20 — final integration image `666200ce7376` (profile diagnostics + Engram prompt AIO threshold)
+
+Final integration branch `perf/ds41-overnight-adopted` (from `develop-1214` at `1b143ea`; `develop-1214`
+untouched) adds one consolidated patch, `0090-dsv41-profile-engram-aio.patch`:
+- `0109`-style profile diagnostics: suppress `PhaseTimer` marks during CUDA graph capture (no more rank-1
+  `cuEventSynchronize`/`follow_refused` errors), profile-only prefill Engram `wait`/`apply` and follower
+  `engram_decode_ms`/`engram_upload_ms` timers; no normal-path behavior.
+- Engram prompt AIO/LEAD threshold: `TF_DS_ENGRAM_AIO_FROM` (default 70,000 tokens) makes prompts at or above it read
+  each Engram layer's prompt rows on the AIO ring with `TF_DS_ENGRAM_LEAD=1` a chunk ahead, while shorter prompts keep
+  the reader pool. Recipe defaults are now `ENGRAM_AIO=1`, `TF_DS_ENGRAM_LEAD=1`, `TF_DS_ENGRAM_AIO_FROM=70000`.
+
+Evidence (`runs/perf-followup-2026-12-19/` on Spark head): branch 1 profile runs (`prof-*`, `prof2-*`); branch 2
+prefill sweep (`b2-*`, A/B/A `b2c-*`); final image host tests 23/23 steps, 652/652 tests; smoke, validate 8/8,
+toolcheck, needle (194,871 tok, 63.9 s), `tool_choice: none`, streamed tool call, fixed greedy hashes (6/6 match
+`79b...`, noting the base image's run-to-run nondeterminism on one short prompt). Final full sparkDash run with
+<=60 C cooldown before every warmup/calibration/size/cell/wave/rep (110 waited steps logged) gave prefill 4K/8K/16K/
+32K/64K/128K/256K = **3,256.2 / 3,177.1 / 3,262.4 / 3,319.3 / 3,243.0 / 3,135.8 / 2,993.9 tok/s** (TTFT
+1.46/2.78/5.22/10.07/20.41/42.00/87.76 s) and decode 1/2/3/4 streams prose t0 **73.7 / 109.8 / 132.3 / 157.0**,
+prose t0.7 thinking **61.5 / 84.2 / 100.1 / 113.2**, code t0 **117.4 / 149.6 / 166.0 / 162.4**, code t0.7 thinking
+**67.1 / 95.0 / 110.5 / 122.2** aggregate tok/s. Compared with `79b...`: 128K +1.6%, 256K +2.5%, short prefill within
+session noise (-2.0% 8K .. +0.5% 4K), decode within noise.
+
+Rejected experiments (kept on their feature branches/evidence, not in the integration branch): branch 1 pinned
+Engram row buffers (host enqueue 26.4 -> 3.9 ms but throughput unchanged); branch 3 draft scheduling knobs
+(`TF_DS_ROUND_MS`, `MOST_DRAFTS`, `DRAFT_SLACK`, `COPY_RATE`, `T25_DRAFT_CAL`, `DRAFTS=0`; no repeatable win);
+branch 4 exact-R Engram decode kernels (fixed-R round times unchanged within noise, natural prompts flat).
