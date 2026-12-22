@@ -1,0 +1,1122 @@
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index 3a6789b..d1a5bb7 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -36,6 +36,7 @@ const kernels = [_]Kernel{
+     .{ .name = "moe_prefill_fp8", .flags = &.{"-O3"} }, // ours: the FP8 E4M3 routed-MoE prefill (TF_DS_MOE_PREFILL_FP8)
+     .{ .name = "dense_fp8", .flags = &.{"-O3"} }, // ours: the FP8 E4M3 dense MLA projections (TF_DS_LINEAR_FP8)
+     .{ .name = "engram_fp8", .flags = &.{"-O3"} }, // ours: FP8 Engram wkv (0088 / #263)
++    .{ .name = "dsv41_indexer_native", .flags = &.{"-O3"} }, // ours: native MXFP4 indexer scorer (TF_DS_INDEXER_NATIVE, default off)
+     .{ .name = "dsv41_port", .flags = torch_ops, .opt_in = true }, // ours: the GLM port's spill block staging (port_kernels.zig; fetch/select/union are dsv41_shard)
+ };
+ 
+diff --git a/zig/kernels/cuda/dsv41_indexer_native.cu b/zig/kernels/cuda/dsv41_indexer_native.cu
+new file mode 100644
+index 0000000..be21899
+--- /dev/null
++++ b/zig/kernels/cuda/dsv41_indexer_native.cu
+@@ -0,0 +1,285 @@
++// Native MXFP4 indexer scorer for DeepSeek-V4.1-Flash (perf/ds41-mxfp4-indexer, TF_DS_INDEXER_NATIVE=1).
++//
++// Attribution / notice (janght-cuda lineage, MIT):
++//   The native MXFP4 indexer design (packed E2M1 keys with per-32-block E8M0 scales, tensor-core key/query scoring
++//   with fused relu*head-weight reduction and top-k key emission) follows the janght-cuda lineage, MIT License:
++//   Copyright (c) janght-cuda contributors. Permission is hereby granted, free of charge, to any person obtaining a
++//   copy of this software and associated documentation files (the "Software"), to deal in the Software without
++//   restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute,
++//   sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do
++//   so, subject to the following conditions: The above copyright notice and this permission notice shall be included
++//   in all copies or substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
++//   KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
++//   PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++//   CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
++//   IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++//
++// Layout/math (FP4 layout oracle settled 2026-12-22; bertholomus/TensorFold deepseek-v41-tp2 @ af26d42):
++//   Index keys D=128, BLOCK=32, E8M0 scales: CODES[row,j] low nibble = element j (0..63), high nibble = element
++//   j+64; SCALES[row,0..1] low-half blocks, SCALES[row,2..3] high-half blocks; scale = 2^(sb-127) (sb<<23 bits).
++//   E2M1 magnitudes [0,0.5,1,1.5,2,3,4,6], sign bit 3. Query q [rows,32,128] bf16 is the already-QDQ'd FP4 query
++//   (ops.fp4_qd(x,32,e4m3_scale=False)); W [rows,32] bf16; VIS int64 [rows]; scores = sum_h relu(q_h . k_t) * w_h
++//   for t < vis, -inf for t >= vis. The reduction order over the 32 heads matches kernels.py's TREE order for
++//   _index_score_rows (pair over h3 = h,h+8, then butterfly over h_low = h mod 8, then the two h4 halves).
++//
++// Kernel: one 4-warp block per (row, 64-key tile), standard bf16 mma.sync.m16n8k16 (sm_121a/GB10) with keys
++// dequantized on the fly to bf16 (the same values as Triton's _index_tile: E2M1 * E8M0 scale, rounded to bf16).
++// This is the conservative, nvcc-verified path; a Blackwell MXFP4 m16n8k64 MMA variant would require extracting the
++// E2M1 query codes and block scales from the bf16 QDQ query and is left as a later optimization.
++// Supports keys (int64 keys + tile maxima), scores (fp32), HAS_BASE, HAS_CAND/CB and DEAD_PAD; unsupported shapes
++// (bf16 keys, IH!=32, ID!=128) fall back to the AOT kit in tri_index.zig. No PDL attributes (plain stream launch).
++//
++// Written host-side without nvcc: conservative C++17 CUDA C++ (no C++20 features, no bf16 conversion operators).
++// Kernel ABI: 9 pointers (Q, K, KS, W, VIS, OUT, KB, CAND, TMAX) then 11 ints (n, rows, nt, cs, cb, keys,
++// has_tmax, has_base, has_cand, dead_pad, skip_dead), matching zig/src/families/dsv41/indexer_native.zig.
++
++#include <cuda_runtime.h>
++#include <cuda_bf16.h>
++#include <stdint.h>
++
++namespace dsv41_idx_native {
++
++__device__ __forceinline__ uint32_t e2m1_bits(uint32_t code) {
++    const uint32_t m = code & 7u;
++    uint32_t bits;
++    if (m >= 2u)
++        bits = (((m >> 1) + 126u) << 23) | ((m & 1u) << 22);
++    else if (m == 1u)
++        bits = 0x3F000000u; // 0.5
++    else
++        bits = 0u;
++    bits |= (code & 8u) << 28; // sign bit 3 -> float sign
++    return bits;
++}
++
++// Round fp32 to bf16 bits (nearest even; preserves NaN/Inf/-0), matching torch's .to(bf16) and the oracle.
++__device__ __forceinline__ uint16_t f32_to_bf16_rn_bits(float x) {
++    const uint32_t u = __float_as_uint(x);
++    const uint32_t exp = (u >> 23) & 0xFFu;
++    const uint32_t mant = u & 0x7FFFFFu;
++    if (exp == 0xFFu && mant != 0u) return (uint16_t)(((u >> 16) | 0x0040u) & 0xFFFFu);
++    return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
++}
++
++// One packed FP4 key element (0..127) times its E8M0 block scale, rounded to bf16 (as _index_tile does).
++__device__ __forceinline__ uint16_t key_bf16(const uint8_t* __restrict__ codes, const uint32_t* sbits, int e) {
++    const int half = e >> 6;
++    const int j = e & 63;
++    const uint32_t code = half ? (uint32_t)(codes[j] >> 4) : (uint32_t)(codes[j] & 15u);
++    const float v = __uint_as_float(e2m1_bits(code));
++    const float s = __uint_as_float(sbits[(half << 1) + (j >> 5)]);
++    return f32_to_bf16_rn_bits(__fmul_rn(v, s));
++}
++
++__device__ __forceinline__ float bf16_bits_to_f32(uint16_t h) {
++    return __uint_as_float((uint32_t)h << 16);
++}
++
++__device__ __forceinline__ void mma_m16n8k16_bf16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
++    asm volatile(
++        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
++        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
++        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++}
++
++} // namespace dsv41_idx_native
++
++extern "C" __global__ void __launch_bounds__(128) tf_ds_indexer_native_kernel(
++    const __nv_bfloat16* __restrict__ Q,
++    const uint8_t* __restrict__ K,
++    const uint8_t* __restrict__ KS,
++    const __nv_bfloat16* __restrict__ W,
++    const long long* __restrict__ VIS,
++    void* __restrict__ OUT,
++    const long long* __restrict__ KB,
++    const uint8_t* __restrict__ CAND,
++    long long* __restrict__ TMAX,
++    int n,
++    int rows,
++    int nt,
++    int cs,
++    int cb,
++    int keys,
++    int has_tmax,
++    int has_base,
++    int has_cand,
++    int dead_pad,
++    int skip_dead) {
++    using namespace dsv41_idx_native;
++    (void)skip_dead; // the output is identical whether dead tiles skip their dots or compute and mask them
++    const int r = (int)blockIdx.x;
++    const int b = (int)blockIdx.y;
++    if (r >= rows) return;
++
++    const int tid = (int)threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const int g = lane >> 2;
++    const int qid = lane & 3;
++    const int t0 = b * 64;
++
++    const long long vis = VIS[r];
++    const bool dead = ((long long)t0 >= vis);
++    if (dead_pad && dead) {
++        if (tid == 0) TMAX[(long long)r * nt + b] = (long long)0x8000000000000000ULL;
++        return;
++    }
++
++    __shared__ __align__(16) uint16_t s_q[32 * 128];
++    __shared__ long long s_wmax[16];
++
++    const uint4* qsrc = reinterpret_cast<const uint4*>(Q + (long long)r * (32 * 128));
++    uint4* qdst = reinterpret_cast<uint4*>(s_q);
++    for (int i = tid; i < 512; i += 128) qdst[i] = qsrc[i];
++    __syncthreads();
++
++    const uint16_t* wrow = reinterpret_cast<const uint16_t*>(W) + (long long)r * 32;
++    const float w0 = bf16_bits_to_f32(wrow[g]);
++    const float w1 = bf16_bits_to_f32(wrow[g + 8]);
++    const float w2 = bf16_bits_to_f32(wrow[16 + g]);
++    const float w3 = bf16_bits_to_f32(wrow[24 + g]);
++
++    const long long base = has_base ? KB[r] : 0;
++    const bool tile_live = !dead;
++
++    float acc_lo[2][2][4];
++    float acc_hi[2][2][4];
++    #pragma unroll
++    for (int m = 0; m < 2; ++m)
++        #pragma unroll
++        for (int j = 0; j < 2; ++j)
++            #pragma unroll
++            for (int q = 0; q < 4; ++q) {
++                acc_lo[m][j][q] = 0.0f;
++                acc_hi[m][j][q] = 0.0f;
++            }
++
++    if (tile_live) {
++        // Per lane, the two keys of this warp's tile for B fragments (n8 column = g): j=0 and j=1.
++        bool ld[2];
++        const uint8_t* kcodes[2];
++        uint32_t sbits[2][4];
++        #pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const int tkey = t0 + warp * 16 + j * 8 + g;
++            ld[j] = (tkey < n) && ((long long)tkey < vis);
++            const long long kr = base + (long long)tkey;
++            kcodes[j] = ld[j] ? (K + kr * 64) : K;
++            #pragma unroll
++            for (int q = 0; q < 4; ++q) {
++                const uint8_t sb = ld[j] ? KS[kr * 4 + q] : (uint8_t)127;
++                sbits[j][q] = ((uint32_t)sb) << 23;
++            }
++        }
++        #pragma unroll
++        for (int ks = 0; ks < 8; ++ks) {
++            const int kbase = ks * 16;
++            uint32_t a[2][4];
++            #pragma unroll
++            for (int m = 0; m < 2; ++m) {
++                const int h0 = m * 16 + g;
++                const int h1 = h0 + 8;
++                const int col = kbase + qid * 2;
++                a[m][0] = *reinterpret_cast<const uint32_t*>(&s_q[h0 * 128 + col]);
++                a[m][1] = *reinterpret_cast<const uint32_t*>(&s_q[h1 * 128 + col]);
++                a[m][2] = *reinterpret_cast<const uint32_t*>(&s_q[h0 * 128 + col + 8]);
++                a[m][3] = *reinterpret_cast<const uint32_t*>(&s_q[h1 * 128 + col + 8]);
++            }
++            uint32_t b0[2], b1[2];
++            #pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                const int e0 = kbase + qid * 2;
++                const int e1 = e0 + 1;
++                const int e2 = e0 + 8;
++                const int e3 = e2 + 1;
++                const uint16_t v0 = ld[j] ? key_bf16(kcodes[j], sbits[j], e0) : (uint16_t)0;
++                const uint16_t v1 = ld[j] ? key_bf16(kcodes[j], sbits[j], e1) : (uint16_t)0;
++                const uint16_t v2 = ld[j] ? key_bf16(kcodes[j], sbits[j], e2) : (uint16_t)0;
++                const uint16_t v3 = ld[j] ? key_bf16(kcodes[j], sbits[j], e3) : (uint16_t)0;
++                b0[j] = (uint32_t)v0 | ((uint32_t)v1 << 16);
++                b1[j] = (uint32_t)v2 | ((uint32_t)v3 << 16);
++            }
++            #pragma unroll
++            for (int j = 0; j < 2; ++j) {
++                #pragma unroll
++                for (int m = 0; m < 2; ++m) {
++                    if (ks < 4)
++                        mma_m16n8k16_bf16(acc_lo[m][j], a[m], b0[j], b1[j]);
++                    else
++                        mma_m16n8k16_bf16(acc_hi[m][j], a[m], b0[j], b1[j]);
++                }
++            }
++        }
++    }
++
++    // Head reduction in kernels.py's TREE order (pair h3, butterfly h_low, halves h4); all lanes run the shuffles.
++    float sc_final[2][2];
++    #pragma unroll
++    for (int j = 0; j < 2; ++j) {
++        #pragma unroll
++        for (int p = 0; p < 2; ++p) {
++            const int i0 = p;
++            const int i1 = p + 2;
++            const float s00 = __fadd_rn(acc_lo[0][j][i0], acc_hi[0][j][i0]);
++            const float s01 = __fadd_rn(acc_lo[0][j][i1], acc_hi[0][j][i1]);
++            const float s10 = __fadd_rn(acc_lo[1][j][i0], acc_hi[1][j][i0]);
++            const float s11 = __fadd_rn(acc_lo[1][j][i1], acc_hi[1][j][i1]);
++            const float t0v = __fmul_rn(s00 > 0.0f ? s00 : 0.0f, w0);
++            const float t1v = __fmul_rn(s01 > 0.0f ? s01 : 0.0f, w1);
++            const float t2v = __fmul_rn(s10 > 0.0f ? s10 : 0.0f, w2);
++            const float t3v = __fmul_rn(s11 > 0.0f ? s11 : 0.0f, w3);
++            float p0 = __fadd_rn(t0v, t1v); // h3 pair, h4=0
++            float p1 = __fadd_rn(t2v, t3v); // h3 pair, h4=1
++            p0 = __fadd_rn(p0, __shfl_xor_sync(0xffffffffu, p0, 4));
++            p1 = __fadd_rn(p1, __shfl_xor_sync(0xffffffffu, p1, 4));
++            p0 = __fadd_rn(p0, __shfl_xor_sync(0xffffffffu, p0, 8));
++            p1 = __fadd_rn(p1, __shfl_xor_sync(0xffffffffu, p1, 8));
++            p0 = __fadd_rn(p0, __shfl_xor_sync(0xffffffffu, p0, 16));
++            p1 = __fadd_rn(p1, __shfl_xor_sync(0xffffffffu, p1, 16));
++            sc_final[j][p] = __fadd_rn(p0, p1);
++        }
++    }
++
++    // Output keys/scores: lanes with g == 0 (lanes 0..3 of each warp) hold the 4 keys of their tid per warp.
++    const float neg_inf = __uint_as_float(0xff800000u);
++    long long local_max = (long long)0x8000000000000000ULL;
++    if (g == 0) {
++        #pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            #pragma unroll
++            for (int p = 0; p < 2; ++p) {
++                const int t = t0 + warp * 16 + j * 8 + qid * 2 + p;
++                if (t >= n) continue;
++                float sc = sc_final[j][p];
++                if ((long long)t >= vis) sc = neg_inf;
++                if (has_cand) {
++                    const uint8_t keep = CAND[(long long)r * cs + (t / cb)];
++                    if (keep == 0) sc = neg_inf;
++                }
++                if (keys) {
++                    const int32_t bits = (sc == 0.0f) ? 0 : __float_as_int(sc);
++                    const int32_t ordered32 = (bits < 0) ? (bits ^ 0x7FFFFFFF) : bits;
++                    const int64_t ordered = (int64_t)ordered32;
++                    const uint64_t kv = ((uint64_t)ordered << 32) | (uint64_t)(0xFFFFFFFFu - (uint32_t)t);
++                    ((long long*)OUT)[(long long)r * n + t] = (long long)kv;
++                    const int64_t kvs = (int64_t)kv;
++                    if (kvs > local_max) local_max = kvs;
++                } else {
++                    ((float*)OUT)[(long long)r * n + t] = sc;
++                }
++            }
++        }
++    }
++    if (keys && has_tmax) {
++        if (g == 0) s_wmax[warp * 4 + qid] = local_max;
++        __syncthreads();
++        if (tid == 0) {
++            long long mx = (long long)0x8000000000000000ULL;
++            #pragma unroll
++            for (int i = 0; i < 16; ++i)
++                if (s_wmax[i] > mx) mx = s_wmax[i];
++            TMAX[(long long)r * nt + b] = mx;
++        }
++    }
++}
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index f8490b0..e1b344a 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -39,6 +39,8 @@ pub const moe_prefill_fp8: []const u8 = if (available) &Blob("fatbin_moe_prefill
+ pub const dense_fp8: []const u8 = if (available) &Blob("fatbin_dense_fp8").bytes else &.{};
+ /// FP8 Engram wkv (engram_fp8.cu; TF_DS_ENGRAM_WKV_FP8).
+ pub const engram_fp8: []const u8 = if (available) &Blob("fatbin_engram_fp8").bytes else &.{};
++/// Native MXFP4 indexer scorer (dsv41_indexer_native.cu; TF_DS_INDEXER_NATIVE, default off).
++pub const dsv41_indexer_native: []const u8 = if (available) &Blob("fatbin_dsv41_indexer_native").bytes else &.{};
+ /// The GLM port's spill block staging (dsv41_port.cu; families/dsv41/port_kernels.zig). Opt in: embedded only by a
+ /// build with -Dport_kernels, else empty (Port.load: error.NoPortKernels).
+ pub const dsv41_port: []const u8 = if (available and options.has_dsv41_port) &Blob("fatbin_dsv41_port").bytes else &.{};
+diff --git a/zig/src/families/dsv41/dsv41.zig b/zig/src/families/dsv41/dsv41.zig
+index 97c9784..095303e 100644
+--- a/zig/src/families/dsv41/dsv41.zig
++++ b/zig/src/families/dsv41/dsv41.zig
+@@ -25,6 +25,7 @@ pub const elf = @import("elf.zig");
+ pub const exl3_linear = @import("exl3_linear.zig");
+ pub const tri_norm = @import("tri_norm.zig");
+ pub const tri_index = @import("tri_index.zig");
++pub const indexer_native = @import("indexer_native.zig");
+ pub const tri_attn = @import("tri_attn.zig");
+ pub const tri_markov = @import("tri_markov.zig");
+ pub const tri_hc = @import("tri_hc.zig");
+@@ -85,6 +86,7 @@ test {
+     refAll(exl3_linear);
+     refAll(tri_norm);
+     refAll(tri_index);
++    refAll(indexer_native);
+     refAll(tri_attn);
+     refAll(tri_markov);
+     refAll(tri_hc);
+diff --git a/zig/src/families/dsv41/indexer_native.zig b/zig/src/families/dsv41/indexer_native.zig
+new file mode 100644
+index 0000000..2e824ff
+--- /dev/null
++++ b/zig/src/families/dsv41/indexer_native.zig
+@@ -0,0 +1,359 @@
++//! TF_DS_INDEXER_NATIVE=1: native CUDA MXFP4 indexer scorer (zig/kernels/cuda/dsv41_indexer_native.cu) replacing the
++//! AOT Triton _index_score / _index_score_rows launch for supported calls (packed FP4 index keys, IH=32, ID=128,
++//! BN=64). Default off; the AOT kit path is unchanged and every unsupported call (bf16 keys, other shapes, missing
++//! image or load failure) falls back to AOT. Planning, eligibility and argument packing are pure and host-tested; the
++//! launch itself runs through the CUDA driver on the served path.
++const std = @import("std");
++const cuda = @import("cuda");
++
++pub const env_name: [:0]const u8 = "TF_DS_INDEXER_NATIVE";
++pub const ih_dim: usize = 32;
++pub const id_dim: usize = 128;
++pub const bn: usize = 64;
++/// 4 warps a block: each warp scores 16 of the tile's 64 keys (two n8 MMA tiles) across all 32 heads.
++pub const threads: u32 = 128;
++
++/// TF_DS_INDEXER_NATIVE's value: exactly "1" enables; unset or anything else keeps the AOT path.
++pub fn enabledFrom(v: ?[]const u8) bool {
++    return std.mem.eql(u8, v orelse return false, "1");
++}
++
++/// The flag read through an injected environment getter (host-testable).
++pub fn enabledFromEnv(get: *const fn ([:0]const u8) ?[]const u8) bool {
++    return enabledFrom(get(env_name));
++}
++
++/// The flag from the process environment (the same read on every rank).
++pub fn enabled() bool {
++    const v = std.c.getenv(env_name) orelse return false;
++    return enabledFrom(std.mem.span(v));
++}
++
++pub const Kernels = struct {
++    module: cuda.Module,
++    score: cuda.Function,
++
++    pub fn load(d: *const cuda.Driver, image: []const u8) !Kernels {
++        var m = try cuda.Module.load(d, image);
++        errdefer m.unload();
++        return .{ .module = m, .score = try m.function("tf_ds_indexer_native_kernel") };
++    }
++
++    pub fn unload(k: *Kernels) void {
++        k.module.unload();
++        k.* = undefined;
++    }
++};
++
++/// What Tri.native_indexer carries: production launches the loaded module; host tests record the planned call.
++pub const Runner = struct {
++    ctx: *anyopaque,
++    run: *const fn (ctx: *anyopaque, s: cuda.Stream, pl: Plan) anyerror!void,
++
++    pub fn launch(r: *const Runner, s: cuda.Stream, pl: Plan) !void {
++        return r.run(r.ctx, s, pl);
++    }
++};
++
++/// The production Runner callback: `ctx` is *const Kernels (Model.indexer_native).
++pub fn launchCtx(ctx: *anyopaque, s: cuda.Stream, pl: Plan) anyerror!void {
++    const k: *const Kernels = @ptrCast(@alignCast(ctx));
++    try launch(k, s, pl);
++}
++
++/// index_keys' cand mask [R, stride] (u8) and its row stride in blocks.
++pub const Cand = struct { mask: u64, stride: usize };
++
++/// A call of the AOT indexer scorer, in the terms the native kernel takes.
++pub const Call = struct {
++    fp4: bool,
++    ih: usize,
++    id: usize,
++    q: u64,
++    codes: u64,
++    scales: u64,
++    w: u64,
++    vis: u64,
++    out: u64,
++    n: usize,
++    rows: usize,
++    base: ?u64 = null,
++    cand: ?Cand = null,
++    cand_block: usize = 8,
++    keys: bool = false,
++    tmax: ?u64 = null,
++    skip_dead: bool = true,
++    dead_pad: bool = false,
++};
++
++/// The native kernel's launch: pointers/scalars packed in the C ABI order plus the grid.
++pub const Plan = struct {
++    q: u64,
++    codes: u64,
++    scales: u64,
++    w: u64,
++    vis: u64,
++    out: u64,
++    kb: u64,
++    cand: u64,
++    tmax: u64,
++    n: u32,
++    rows: u32,
++    nt: u32,
++    cs: u32,
++    cb: u32,
++    keys: bool,
++    has_tmax: bool,
++    has_base: bool,
++    has_cand: bool,
++    dead_pad: bool,
++    skip_dead: bool,
++};
++
++/// The native launch for `c` when it is supported; null means the AOT kit path must serve the call.
++/// Supported: packed FP4 keys, IH=32, ID=128, BN=64, any row count (decode/prompt), keys or fp32 scores, base,
++/// candidate mask and dead-tile padding. BF16 keys, other head/key dims and impossible shapes fall back to AOT.
++pub fn plan(c: Call) ?Plan {
++    if (!c.fp4) return null;
++    if (c.ih != ih_dim or c.id != id_dim) return null;
++    if (c.rows == 0 or c.n == 0) return null;
++    if (c.rows > std.math.maxInt(i32) or c.n > std.math.maxInt(i32)) return null;
++    if (c.cand != null and !c.keys) return null;
++    if (c.dead_pad and !(c.keys and c.tmax != null)) return null;
++    if (c.cand) |cd| {
++        if (c.cand_block == 0) return null;
++        if (cd.stride > std.math.maxInt(i32)) return null;
++    }
++    if (c.cand_block > std.math.maxInt(i32)) return null;
++    const nt = (c.n + bn - 1) / bn;
++    if (nt == 0 or nt > std.math.maxInt(i32)) return null;
++    const has_tmax = c.keys and c.tmax != null;
++    const has_base = c.base != null;
++    const has_cand = c.cand != null;
++    const kb = c.base orelse c.vis;
++    const cand_ptr = if (c.cand) |cd| cd.mask else c.vis;
++    const cs: usize = if (c.cand) |cd| cd.stride else 0;
++    const cb: usize = if (has_cand) c.cand_block else 8;
++    return .{
++        .q = c.q,
++        .codes = c.codes,
++        .scales = c.scales,
++        .w = c.w,
++        .vis = c.vis,
++        .out = c.out,
++        .kb = kb,
++        .cand = cand_ptr,
++        .tmax = c.tmax orelse c.out,
++        .n = @intCast(c.n),
++        .rows = @intCast(c.rows),
++        .nt = @intCast(nt),
++        .cs = @intCast(cs),
++        .cb = @intCast(cb),
++        .keys = c.keys,
++        .has_tmax = has_tmax,
++        .has_base = has_base,
++        .has_cand = has_cand,
++        .dead_pad = c.dead_pad,
++        .skip_dead = c.skip_dead,
++    };
++}
++
++/// One 4-warp block per (row, 64-key tile); the kernel's q row and warp maxima live in static shared memory.
++pub fn config(p: Plan) cuda.Config {
++    return .{ .grid = .{ .x = p.rows, .y = p.nt, .z = 1 }, .block = .{ .x = threads, .y = 1, .z = 1 } };
++}
++
++/// The kernel's 20 parameters in C declaration order: 9 pointers, then 11 ints.
++pub fn packArgs(p: Plan, a: *cuda.Args) void {
++    a.add(p.q);
++    a.add(p.codes);
++    a.add(p.scales);
++    a.add(p.w);
++    a.add(p.vis);
++    a.add(p.out);
++    a.add(p.kb);
++    a.add(p.cand);
++    a.add(p.tmax);
++    a.add(@as(c_int, @intCast(p.n)));
++    a.add(@as(c_int, @intCast(p.rows)));
++    a.add(@as(c_int, @intCast(p.nt)));
++    a.add(@as(c_int, @intCast(p.cs)));
++    a.add(@as(c_int, @intCast(p.cb)));
++    a.add(@as(c_int, @intFromBool(p.keys)));
++    a.add(@as(c_int, @intFromBool(p.has_tmax)));
++    a.add(@as(c_int, @intFromBool(p.has_base)));
++    a.add(@as(c_int, @intFromBool(p.has_cand)));
++    a.add(@as(c_int, @intFromBool(p.dead_pad)));
++    a.add(@as(c_int, @intFromBool(p.skip_dead)));
++}
++
++pub fn launch(k: *const Kernels, s: cuda.Stream, pl: Plan) !void {
++    var a: cuda.Args = .{};
++    packArgs(pl, &a);
++    try cuda.launch.launch(k.score, config(pl), s, &a);
++}
++
++// -- host tests ------------------------------------------------------------------------------------------------------
++
++test "TF_DS_INDEXER_NATIVE parses exactly 1 and defaults off" {
++    const Env = struct {
++        var value: ?[]const u8 = null;
++        fn get(name: [:0]const u8) ?[]const u8 {
++            if (!std.mem.eql(u8, name, env_name)) return null;
++            return value;
++        }
++    };
++    try std.testing.expect(!enabledFrom(null));
++    try std.testing.expect(!enabledFrom(""));
++    try std.testing.expect(!enabledFrom("0"));
++    try std.testing.expect(!enabledFrom("true"));
++    try std.testing.expect(!enabledFrom(" 1 "));
++    try std.testing.expect(!enabledFrom("01"));
++    try std.testing.expect(enabledFrom("1"));
++    Env.value = null;
++    try std.testing.expect(!enabledFromEnv(Env.get));
++    Env.value = "0";
++    try std.testing.expect(!enabledFromEnv(Env.get));
++    Env.value = "1";
++    try std.testing.expect(enabledFromEnv(Env.get));
++}
++
++test "native indexer eligibility covers prompt and decode shapes and rejects fallbacks" {
++    const base_call: Call = .{
++        .fp4 = true,
++        .ih = 32,
++        .id = 128,
++        .q = 0x1000,
++        .codes = 0x2000,
++        .scales = 0x3000,
++        .w = 0x4000,
++        .vis = 0x5000,
++        .out = 0x6000,
++        .n = 4096,
++        .rows = 2048,
++    };
++    // Prompt keys + tmax (rows > 16): _index_score_rows' shape.
++    var c = base_call;
++    c.keys = true;
++    c.tmax = 0x7000;
++    const pk = plan(c).?;
++    try std.testing.expectEqual(@as(u32, 2048), pk.rows);
++    try std.testing.expectEqual(@as(u32, 4096), pk.n);
++    try std.testing.expectEqual(@as(u32, 64), pk.nt);
++    try std.testing.expect(pk.keys and pk.has_tmax and !pk.has_base and !pk.has_cand and !pk.dead_pad);
++    try std.testing.expectEqual(@as(u64, 0x7000), pk.tmax);
++    try std.testing.expectEqual(@as(u64, 0x5000), pk.kb); // no base: vis stands in, as in the AOT launch
++    try std.testing.expectEqual(@as(u64, 0x5000), pk.cand);
++    try std.testing.expectEqual(@as(u32, 0), pk.cs);
++    try std.testing.expectEqual(@as(u32, 8), pk.cb);
++
++    // Prompt fp32 scores with rows <= 16 and n < BN: still native, nt = 1.
++    var s = base_call;
++    s.rows = 8;
++    s.n = 1;
++    const ps = plan(s).?;
++    try std.testing.expectEqual(@as(u32, 1), ps.nt);
++    try std.testing.expect(!ps.keys and !ps.has_tmax);
++    try std.testing.expectEqual(@as(u64, 0x6000), ps.tmax); // out stands in when there is no tmax
++
++    // Decode index_keys: base + candidate mask + tmax (pruned dead padding).
++    var d = base_call;
++    d.rows = 16;
++    d.n = 1000;
++    d.base = 0x8000;
++    d.cand = .{ .mask = 0x9000, .stride = 125 };
++    d.cand_block = 8;
++    d.keys = true;
++    d.tmax = 0xa000;
++    d.dead_pad = true;
++    const pd = plan(d).?;
++    try std.testing.expectEqual(@as(u32, 16), pd.nt);
++    try std.testing.expect(pd.has_base and pd.has_cand and pd.has_tmax and pd.dead_pad);
++    try std.testing.expectEqual(@as(u64, 0x8000), pd.kb);
++    try std.testing.expectEqual(@as(u64, 0x9000), pd.cand);
++    try std.testing.expectEqual(@as(u32, 125), pd.cs);
++    try std.testing.expectEqual(@as(u32, 8), pd.cb);
++
++    // Unsupported calls: bf16 keys, wrong IH/ID, empty shapes, cand without keys, dead_pad without tmax.
++    var bad = base_call;
++    bad.fp4 = false;
++    try std.testing.expect(plan(bad) == null);
++    bad = base_call;
++    bad.ih = 16;
++    try std.testing.expect(plan(bad) == null);
++    bad = base_call;
++    bad.id = 64;
++    try std.testing.expect(plan(bad) == null);
++    bad = base_call;
++    bad.n = 0;
++    try std.testing.expect(plan(bad) == null);
++    bad = base_call;
++    bad.rows = 0;
++    try std.testing.expect(plan(bad) == null);
++    bad = base_call;
++    bad.cand = .{ .mask = 0x9000, .stride = 8 };
++    try std.testing.expect(plan(bad) == null);
++    bad = base_call;
++    bad.keys = true;
++    bad.tmax = null;
++    bad.dead_pad = true;
++    try std.testing.expect(plan(bad) == null);
++    bad = base_call;
++    bad.keys = true;
++    bad.cand = .{ .mask = 0x9000, .stride = 8 };
++    bad.cand_block = 0;
++    try std.testing.expect(plan(bad) == null);
++}
++
++test "native indexer launch config and argument order match the CUDA kernel ABI" {
++    const c: Call = .{
++        .fp4 = true,
++        .ih = 32,
++        .id = 128,
++        .q = 0x1000,
++        .codes = 0x2000,
++        .scales = 0x3000,
++        .w = 0x4000,
++        .vis = 0x5000,
++        .out = 0x6000,
++        .n = 4096,
++        .rows = 2048,
++        .keys = true,
++        .tmax = 0x7000,
++    };
++    const p = plan(c).?;
++    const cfg = config(p);
++    try std.testing.expectEqual(@as(c_uint, 2048), cfg.grid.x);
++    try std.testing.expectEqual(@as(c_uint, 64), cfg.grid.y);
++    try std.testing.expectEqual(@as(c_uint, 1), cfg.grid.z);
++    try std.testing.expectEqual(@as(c_uint, threads), cfg.block.x);
++    try std.testing.expectEqual(@as(c_uint, 1), cfg.block.y);
++    try std.testing.expectEqual(@as(c_uint, 1), cfg.block.z);
++    try std.testing.expectEqual(@as(c_uint, 0), cfg.shared);
++
++    var a: cuda.Args = .{};
++    packArgs(p, &a);
++    try std.testing.expectEqual(@as(usize, 20), a.count);
++    // 9 pointers: Q, K, KS, W, VIS, OUT, KB, CAND, TMAX
++    try std.testing.expectEqual(@as(?u64, 0x1000), a.integer(0));
++    try std.testing.expectEqual(@as(?u64, 0x2000), a.integer(1));
++    try std.testing.expectEqual(@as(?u64, 0x3000), a.integer(2));
++    try std.testing.expectEqual(@as(?u64, 0x4000), a.integer(3));
++    try std.testing.expectEqual(@as(?u64, 0x5000), a.integer(4));
++    try std.testing.expectEqual(@as(?u64, 0x6000), a.integer(5));
++    try std.testing.expectEqual(@as(?u64, 0x5000), a.integer(6)); // KB = vis (no base)
++    try std.testing.expectEqual(@as(?u64, 0x5000), a.integer(7)); // CAND = vis (no mask)
++    try std.testing.expectEqual(@as(?u64, 0x7000), a.integer(8)); // TMAX
++    // 11 ints: n, rows, nt, cs, cb, keys, has_tmax, has_base, has_cand, dead_pad, skip_dead
++    try std.testing.expectEqual(@as(?u64, 4096), a.integer(9));
++    try std.testing.expectEqual(@as(?u64, 2048), a.integer(10));
++    try std.testing.expectEqual(@as(?u64, 64), a.integer(11));
++    try std.testing.expectEqual(@as(?u64, 0), a.integer(12));
++    try std.testing.expectEqual(@as(?u64, 8), a.integer(13));
++    try std.testing.expectEqual(@as(?u64, 1), a.integer(14));
++    try std.testing.expectEqual(@as(?u64, 1), a.integer(15));
++    try std.testing.expectEqual(@as(?u64, 0), a.integer(16));
++    try std.testing.expectEqual(@as(?u64, 0), a.integer(17));
++    try std.testing.expectEqual(@as(?u64, 0), a.integer(18));
++    try std.testing.expectEqual(@as(?u64, 1), a.integer(19));
++}
+diff --git a/zig/src/families/dsv41/lanes_main.zig b/zig/src/families/dsv41/lanes_main.zig
+index 2e46f0f..fe42011 100644
+--- a/zig/src/families/dsv41/lanes_main.zig
++++ b/zig/src/families/dsv41/lanes_main.zig
+@@ -9,6 +9,7 @@
+ //! line a request, then the summary. FILE: zrec_lanereq.py's requests (prompt ids, max_tokens, sampling, expect_sha).
+ //! KIT_DIR: a gate dir's aot/, cubins/, RoPE tables (as many rows as the pool) and engram.json.
+ //! TF_DS_PROMPT_WINDOW_ROWS and TF_DS_PROMPT_GEMM_ROWS (64 and 128 unset) are read here as the served process reads them: set them alike on every rank.
++//! TF_DS_INDEXER_NATIVE=1 (default off) is read here too, as the served process reads it: set it alike on every rank.
+ //! The spill tier (GPU validation of keep, evict, restore and restart without the HTTP server): every rank takes
+ //! --spill-dir DIR --spill-gib G [--spill-min-free-gib F] [--spill-min-tokens T] [--spill-quota Q]
+ //! [--spill-staging-mib M] (else TF_DS_SPILL_DIR, TF_DS_SPILL_GIB, ... and TF_SPILL_TURNS / TF_SPILL_FLUSH_MS; the
+@@ -115,6 +116,7 @@ pub fn main(init: std.process.Init) !u8 {
+     };
+     o.window_rows = try dsv41.prompt_rows.windowFromEnv();
+     o.gemm_rows = try dsv41.prompt_rows.gemmFromEnv();
++    o.indexer_native = dsv41.indexer_native.enabledFromEnv(dsv41.native.getenvFn);
+     var requests_file: ?[]const u8 = null;
+     var parallel: ?usize = null; // default: every stream of the pool
+     var arena_gib: ?usize = null;
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index 6e5ec15..a2f855c 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -39,6 +39,7 @@ const shard = @import("shard.zig");
+ const shard_ops = @import("shard_ops.zig");
+ const prompt_rows = @import("prompt_rows.zig");
+ const expert_prune = @import("expert_prune.zig");
++const indexer_native = @import("indexer_native.zig");
+ 
+ /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
+ pub const chunk_rows = 4096;
+@@ -131,6 +132,7 @@ pub const Options = struct {
+     window_rows: usize = prompt_rows.default_window, // a chunk under these rows takes the MoE decode window (TF_DS_PROMPT_WINDOW_ROWS; every rank alike)
+     gemm_rows: usize = prompt_rows.default_gemm, // a chunk over these rows takes the prefill GEMM (TF_DS_PROMPT_GEMM_ROWS; every rank alike)
+     slice_layers: usize = 0, // a chunk's layers between decode rounds (TF_DS_PREFILL_SLICE; rank 0's: a follower runs the slices its frames name; 0: the whole chunk)
++    indexer_native: bool = false, // TF_DS_INDEXER_NATIVE=1: native MXFP4 indexer scorer for packed FP4 keys (unsupported shapes fall back to AOT)
+     streams: usize = draft.default_streams, // the pool's streams (--parallel; the four-node lane's 16)
+     round_ms: ?[]const f64 = null, // the lane core's round costs by rows (TF_DS_ROUND_MS; null: the served ROUND_MS)
+     vision_bias: ?[]const u8 = null, // gate_bias_vl.safetensors (null: the kit's vision/): the image-span routing bias
+@@ -189,6 +191,8 @@ pub const Model = struct {
+     exk: exl3_experts.Kernels,
+     ops: ops_mod.Ops,
+     ex: exact.Exact,
++    indexer_native: ?indexer_native.Kernels = null, // TF_DS_INDEXER_NATIVE=1: the native MXFP4 indexer image (null: AOT)
++    indexer_native_runner: ?indexer_native.Runner = null, // the Runner Tri.native_indexer points at
+     rope_buf: cuda.DeviceBuffer,
+     arena: prompt.Arena,
+     eng: prompt.Engine,
+@@ -313,6 +317,8 @@ pub const Model = struct {
+         m.two = null;
+         m.rdma_rings = null;
+         m.kvs = null;
++        m.indexer_native = null;
++        m.indexer_native_runner = null;
+         const d = ctx.d;
+         m.cfg = try Config.read(a, io, o.model_dir);
+         const c = &m.cfg;
+@@ -441,6 +447,22 @@ pub const Model = struct {
+         m.eng.window_rows = m.window_rows;
+         m.eng.gemm_rows = m.gemm_rows;
+         m.eng.plain_rows = o.plain_rows;
++        if (o.indexer_native) {
++            if (cuda.kernels.dsv41_indexer_native.len == 0) {
++                std.log.warn("dsv41: indexer native DISABLED -> no kernel image in this build (AOT fallback)", .{});
++            } else {
++                m.indexer_native = indexer_native.Kernels.load(d, cuda.kernels.dsv41_indexer_native) catch |err| blk: {
++                    std.log.warn("dsv41: indexer native DISABLED -> {s} (AOT fallback)", .{@errorName(err)});
++                    break :blk null;
++                };
++                if (m.indexer_native) |*k| {
++                    m.indexer_native_runner = .{ .ctx = @ptrCast(k), .run = indexer_native.launchCtx };
++                    if (m.indexer_native_runner) |*r| m.eng.t.native_indexer = r;
++                    std.log.info("dsv41: indexer native on (TF_DS_INDEXER_NATIVE=1): packed FP4 keys, IH=32, ID=128, BN=64; unsupported calls fall back to the AOT kit", .{});
++                }
++            }
++        }
++        errdefer if (m.indexer_native) |*k| k.unload();
+         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, chunk_rows, m.request_cap);
+         errdefer if (m.kvs) |*x| x.k.unload(); // (registered before the load: nothing between them leaks it)
+         if (mode != .off) {
+@@ -469,6 +491,7 @@ pub const Model = struct {
+         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.request_cap);
+         try m.agreePrune();
+         try m.agreeKeyed();
++        try m.agreeNative();
+         if (m.kvs != null) try m.rd.useShard(&m.eng, &m.arena, a);
+         m.amax = try m.arena.take(round.max_rows * 4);
+         m.draw_tab = if (m.ops.draw_rows != null) try m.arena.take(round.max_rows * @sizeOf(ops_mod.DrawRow)) else 0;
+@@ -569,15 +592,16 @@ pub const Model = struct {
+     /// What every rank serves once agree has compared them.
+     const Agreed = struct { mode: shard.Mode, pool: usize, window: usize };
+ 
+-    /// Every rank's (mode, pool, window, round rows, prompt window rows, prompt GEMM rows) gathered and compared before any buffer depends on them. A rank
+-    /// whose shard switch or pool did not parse sends a sentinel (bad_setting) instead of failing before the gather,
+-    /// then refuses with its own error after it; the other rank sees the sentinel and refuses too (KvShardMismatch),
+-    /// so neither waits on the other. A rank whose switch, pool or round rows differ from rank 0's refuses
+-    /// (KvShardMismatch, on both at once), a window given on both must match, and a rank without one takes rank 0's
+-    /// (the follower lane has no --context). Ranks on different prompt rows refuse too (PromptRowsMismatch): they would
+-    /// launch different kernels for one chunk and sum wrong partials.
++    /// Every rank's (mode, pool, window, round rows, prompt window rows, prompt GEMM rows, native indexer flag) gathered
++    /// and compared before any buffer depends on them. A rank whose shard switch or pool did not parse sends a sentinel
++    /// (bad_setting) instead of failing before the gather, then refuses with its own error after it; the other rank sees
++    /// the sentinel and refuses too (KvShardMismatch), so neither waits on the other. A rank whose switch, pool or round
++    /// rows differ from rank 0's refuses (KvShardMismatch, on both at once), a window given on both must match, and a
++    /// rank without one takes rank 0's (the follower lane has no --context). Ranks on different prompt rows refuse too
++    /// (PromptRowsMismatch): they would launch different kernels for one chunk and sum wrong partials. Ranks on
++    /// different TF_DS_INDEXER_NATIVE settings refuse (IndexerNativeMismatch): they would launch different indexers.
+     fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize) !Agreed {
+-        const n: usize = 6;
++        const n: usize = 7;
+         const bad_setting: u64 = 0xff;
+         const mine = [n]u64{
+             if (want_mode) |x| @backingInt(x) else |_| bad_setting,
+@@ -586,6 +610,7 @@ pub const Model = struct {
+             o.round_rows,
+             o.window_rows,
+             o.gemm_rows,
++            @intFromBool(o.indexer_native),
+         };
+         var dev = try cuda.DeviceBuffer.alloc(m.ctx.d, (1 + o.world) * n * 8);
+         defer dev.free();
+@@ -603,6 +628,7 @@ pub const Model = struct {
+             if (r[0] == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
+             if (r[0] != all[0][0] or r[1] != all[0][1] or r[3] != all[0][3]) return error.KvShardMismatch;
+             if (r[4] != all[0][4] or r[5] != all[0][5]) return error.PromptRowsMismatch;
++            if (r[6] != all[0][6]) return error.IndexerNativeMismatch;
+             if (r[2] != 0 and all[0][2] != 0 and r[2] != all[0][2]) return error.KvShardMismatch;
+         }
+         const window = if (own_window) |w| w else if (all[0][2] != 0) all[0][2] else pool;
+@@ -648,6 +674,23 @@ pub const Model = struct {
+         }
+     }
+ 
++    /// Every rank actually runs the native indexer scorer, or every rank falls back to AOT: one rank loading its
++    /// module and the other falling back (e.g. a missing symbol or image) would launch different kernels for one chunk
++    /// and sum wrong partials. Collective, so it runs with TF_DS_INDEXER_NATIVE off too.
++    fn agreeNative(m: *Model) !void {
++        const d = m.ctx.d;
++        var dev = try cuda.DeviceBuffer.alloc(d, 1 + max_world);
++        defer dev.free();
++        const mine = [1]u8{@intFromBool(m.eng.t.native_indexer != null)};
++        try dev.upload(0, &mine);
++        try m.comm.allGather(dev.ptr, dev.ptr + 1, 1, .u8, m.stream);
++        try m.stream.synchronize();
++        var all: [max_world]u8 = undefined;
++        const got = all[0..m.world];
++        try dev.download(1, got);
++        if (!std.mem.allEqual(u8, got[1..], got[0])) return error.IndexerNativeMismatch;
++    }
++
+     /// The prune kernel's counters since the start (null: the prune is off).
+     pub fn pruneStats(m: *Model) !?expert_prune.Stats {
+         if (m.rd.pstat == 0) return null;
+@@ -755,6 +798,7 @@ pub const Model = struct {
+         if (m.kv_span) |*x| x.deinit();
+         m.rope_buf.free();
+         m.ex.unload();
++        if (m.indexer_native) |*k| k.unload();
+         m.ops.unload();
+         m.exk.unload();
+         m.lg.unload();
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+index 4501ce8..4ea8bd7 100644
+--- a/zig/src/families/dsv41/native.zig
++++ b/zig/src/families/dsv41/native.zig
+@@ -32,6 +32,10 @@
+ //!                                               less a rank at 2,048 rows and a 1M context); TP2 only
+ //!   TF_DS_PLAIN_ROWS                            the rows a mixed pack's plain (cuBLAS) linear runs over, padded to this
+ //!                                               count so a token's bits do not change with the round's shape (16; 0: off)
++//!   TF_DS_INDEXER_NATIVE=1                      the native MXFP4 indexer scorer (dsv41_indexer_native.cu) replaces the
++//!                                               AOT _index_score / _index_score_rows launch for packed FP4 keys
++//!                                               (IH=32, ID=128, BN=64); unsupported calls and load failure fall back
++//!                                               to AOT (unset: off; set alike on every rank: Model.agree compares it)
+ //!   TF_RDMA_DEVICES                             the decode gathers over the RDMA ring on these devices (else NCCL)
+ //!   TF_DS_GRAPHS=1                              the rounds' stretches as CUDA graphs
+ //!   TF_DS_GRAPH_CAP=N                           (with TF_DS_GRAPHS) the captured stretches kept at most, the least
+@@ -98,6 +102,7 @@ const kv_lanes = @import("kv_lanes.zig");
+ const api = @import("engine_api");
+ const comm = @import("comm.zig");
+ const rdma = @import("rdma.zig");
++const indexer_native = @import("indexer_native.zig");
+ 
+ pub const model_type = "deepseek_v41";
+ pub const formats: []const []const u8 = &.{"exl3-mul1"};
+@@ -256,6 +261,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         .round_ms = if (getenv("TF_DS_ROUND_MS")) |v| lanes_mod.parseMs(std.heap.page_allocator, v) catch return error.BadRoundMs else null,
+         .streams = if (getenv("TF_DS_STREAMS")) |v| std.fmt.parseInt(usize, v, 10) catch return error.BadStreams else model.max_streams_default,
+         .slice_layers = if (getenv(model.slice_env)) |v| model.parseSliceLayers(v) catch return error.BadSliceLayers else 0,
++        .indexer_native = indexer_native.enabledFromEnv(getenvFn),
+     };
+     st.m = try model.Model.open(gpa, io, ctx, mo);
+     errdefer st.m.close();
+@@ -671,6 +677,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.BadPromptWindowRows => rows_mod.window_hint,
+         error.BadPromptGemmRows => rows_mod.gemm_hint,
+         error.PromptRowsMismatch => "TF_DS_PROMPT_WINDOW_ROWS / TF_DS_PROMPT_GEMM_ROWS: the ranks run different prompt paths; set them alike on every rank (tf-dsv41-lanes reads them too)",
++        error.IndexerNativeMismatch => "TF_DS_INDEXER_NATIVE: the ranks differ (or one rank could not load the native indexer kernel); set it alike on every rank with the same build (tf-dsv41-lanes reads it too)",
+         error.BadRoundRows => "TF_DS_ROUND_ROWS: a round's rows at most, 16 .. 48",
+         error.BadPassRows => "TF_DS_PASS_ROWS: a multiple of 2,048 from 2,048 to the build's pass rows; TF_DS_PASS_FROM: a position",
+         error.BadGraphCap => "TF_DS_GRAPH_CAP: the captured CUDA graphs kept at most, a count (0: all)",
+@@ -732,6 +739,7 @@ test "refusals name what to set" {
+     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.BadPromptWindowRows).?, "TF_DS_PROMPT_WINDOW_ROWS") != null);
+     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.BadPromptGemmRows).?, "TF_DS_PROMPT_GEMM_ROWS") != null);
+     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.PromptRowsMismatch).?, "TF_DS_PROMPT_GEMM_ROWS") != null);
++    try std.testing.expect(std.mem.indexOf(u8, explain(null, error.IndexerNativeMismatch).?, "TF_DS_INDEXER_NATIVE") != null);
+     for ([_]anyerror{ error.BadPart, error.WindowTooWide, error.FetchTooLarge, error.BadFetch, error.NoKvShard, error.CrossesPart, error.ShardDiverged, error.StaleExtent, error.TransferFailed, error.TransferTimeout, error.KvShardNotStarted, error.BadPlan, error.ShardRingOrder, error.BadRingRows }) |err|
+         try std.testing.expect(std.mem.indexOf(u8, explain(null, err).?, "TF_DS_KV_SHARD=0") != null);
+     for ([_]anyerror{ error.KvShardSettingsMismatch, error.BadKvShardRing }) |err|
+@@ -982,6 +990,23 @@ fn passRows(t: []const u8) !usize {
+     return n;
+ }
+ 
++test "TF_DS_INDEXER_NATIVE is parsed from the environment and defaults off" {
++    const Env = struct {
++        var value: ?[]const u8 = null;
++        fn get(name: [:0]const u8) ?[]const u8 {
++            if (!std.mem.eql(u8, name, indexer_native.env_name)) return null;
++            return value;
++        }
++    };
++    try std.testing.expect(!indexer_native.enabledFromEnv(Env.get));
++    Env.value = "0";
++    try std.testing.expect(!indexer_native.enabledFromEnv(Env.get));
++    Env.value = "1";
++    try std.testing.expect(indexer_native.enabledFromEnv(Env.get));
++    Env.value = "true";
++    try std.testing.expect(!indexer_native.enabledFromEnv(Env.get));
++}
++
+ test "passRows takes multiples of the resume grid up to the pass rows" {
+     try std.testing.expectEqual(@as(usize, model.resume_rows), try passRows("2048"));
+     try std.testing.expectEqual(@as(usize, model.chunk_rows), try passRows("4096"));
+diff --git a/zig/src/families/dsv41/tri.zig b/zig/src/families/dsv41/tri.zig
+index 3ed3e27..03d7d63 100644
+--- a/zig/src/families/dsv41/tri.zig
++++ b/zig/src/families/dsv41/tri.zig
+@@ -3,6 +3,7 @@
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const aot = cuda.aot;
++const indexer_native = @import("indexer_native.zig");
+ 
+ /// Where launches go: the captured set on a stream, or (tests) a log compared with the recorded launches.
+ /// kernels.decode_rows(): the most rows a call takes the row-invariant decode kernels with now: 16 (DECODE_ROWS), or a
+@@ -18,6 +19,9 @@ pub const Tri = struct {
+     /// Tests with a log (no set to ask): a kit's variant specs (aot.json `kernels`) that launch-shape choices ask
+     /// instead of a set (aot.specsHave; tri_norm.rowmmPartsPiece). Null with a log: every launch resolves, as recorded.
+     kit: ?[]const aot.KernelJson = null,
++    /// TF_DS_INDEXER_NATIVE=1: the native MXFP4 indexer scorer (indexer_native.zig) when the call is supported; null
++    /// (the default, and every unsupported shape) keeps the AOT _index_score / _index_score_rows launch.
++    native_indexer: ?*const indexer_native.Runner = null,
+ 
+     pub fn run(t: Tri, name: []const u8, grid: [3]u32, args: []const aot.Arg, consts: []const aot.Const) !void {
+         if (t.log) |l| return l.add(name, grid, args, consts);
+diff --git a/zig/src/families/dsv41/tri_index.zig b/zig/src/families/dsv41/tri_index.zig
+index 09c5582..76fb94f 100644
+--- a/zig/src/families/dsv41/tri_index.zig
++++ b/zig/src/families/dsv41/tri_index.zig
+@@ -3,6 +3,7 @@
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const tri = @import("tri.zig");
++const indexer_native = @import("indexer_native.zig");
+ const aot = cuda.aot;
+ const Tri = tri.Tri;
+ const u = tri.u;
+@@ -69,6 +70,29 @@ pub fn indexScore(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u6
+     const ot: []const u8 = if (keys) "*i64" else "*fp32";
+     // tmax [R, cdiv(n, 64)] int64 (its maxima only with keys); without it the kernel gets out there
+     const tm = p("TMAX", if (tmax != null) "*i64" else ot, tmax orelse out);
++    // TF_DS_INDEXER_NATIVE=1: the native MXFP4 scorer when the call is supported (packed FP4, IH=32, ID=128, BN=64);
++    // every other call (bf16 keys, other shapes, load failure) keeps the AOT launch below.
++    if (t.native_indexer) |r| {
++        if (indexer_native.plan(.{
++            .fp4 = k == .fp4,
++            .ih = ih,
++            .id = id,
++            .q = q,
++            .codes = k.codes(),
++            .scales = k.scales(),
++            .w = w,
++            .vis = vis,
++            .out = out,
++            .n = n,
++            .rows = rows,
++            .base = base,
++            .keys = keys,
++            .tmax = tmax,
++        })) |pl| {
++            try r.launch(t.stream, pl);
++            return;
++        }
++    }
+     if (rows <= tri.decode_rows or rowwise) {
+         // base [R]: each row's first pool row (concurrent rounds); vis stands in for it and for the candidate mask
+         // HAS_CAND, CB and DEAD_PAD at the kernel's defaults (index_score passes none of them)
+@@ -102,13 +126,39 @@ pub fn indexKeys(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, base: ?u
+     // the mask as u8 (cand.view(torch.uint8)), its row stride; without one vis stands in, stride 0
+     const cv = if (cand) |m| p("CAND", "*u8", m.mask) else p("CAND", "*i64", vis);
+     const cs: usize = if (cand) |m| m.stride else 0;
++    const dead_pad = skip and tmax != null and prunes(n, pruned_k);
++    if (t.native_indexer) |r| {
++        if (indexer_native.plan(.{
++            .fp4 = k == .fp4,
++            .ih = ih,
++            .id = id,
++            .q = q,
++            .codes = k.codes(),
++            .scales = k.scales(),
++            .w = w,
++            .vis = vis,
++            .out = out,
++            .n = n,
++            .rows = rows,
++            .base = base,
++            .cand = if (cand) |m| .{ .mask = m.mask, .stride = m.stride } else null,
++            .cand_block = cand_block,
++            .keys = true,
++            .tmax = tmax,
++            .skip_dead = skip,
++            .dead_pad = dead_pad,
++        })) |pl| {
++            try r.launch(t.stream, pl);
++            return;
++        }
++    }
+     try t.run("_index_score", .{ u(rows), nt, 1 }, &.{
+         p("Q", "*bf16", q),    p("K", k.ty(), k.codes()), p("KS", k.ty(), k.scales()),        p("Wt", "*bf16", w),
+         p("VIS", "*i64", vis), p("OUT", "*i64", out),     int("n", n),                        p("KB", "*i64", base orelse vis),
+         cv,                    int("cs", cs),             p("TMAX", "*i64", tmax orelse out), int("nt", nt),
+     }, &.{
+         ci("IH", ih),                 ci("ID", id),         ci("BN", tile),   cb("PACKED", k == .fp4),      cb("HAS_BASE", base != null), t.pdlConst(),
+-        cb("HAS_CAND", cand != null), ci("CB", cand_block), cb("KEYS", true), cb("HAS_TMAX", tmax != null), cb("SKIP_DEAD", skip),        cb("DEAD_PAD", skip and tmax != null and prunes(n, pruned_k)),
++        cb("HAS_CAND", cand != null), ci("CB", cand_block), cb("KEYS", true), cb("HAS_TMAX", tmax != null), cb("SKIP_DEAD", skip),        cb("DEAD_PAD", dead_pad),
+     });
+ }
+ 
+@@ -268,3 +318,82 @@ test "score_keys launches _score_keys as recorded" {
+         }
+     }.call);
+ }
++
++test "TF_DS_INDEXER_NATIVE replaces the AOT scorer only when enabled and supported" {
++    const Fake = struct {
++        var calls: usize = 0;
++        var last: ?indexer_native.Plan = null;
++        fn run(ctx: *anyopaque, s: cuda.Stream, pl: indexer_native.Plan) anyerror!void {
++            _ = ctx;
++            _ = s;
++            calls += 1;
++            last = pl;
++        }
++    };
++    var dummy: u8 = 0;
++    var runner: indexer_native.Runner = .{ .ctx = @ptrCast(&dummy), .run = Fake.run };
++    var log: tri.Log = .{ .gpa = std.testing.allocator };
++    defer log.deinit();
++    const resetLog = struct {
++        fn reset(l: *tri.Log) void {
++            for (l.items.items) |k| {
++                l.gpa.free(k.args);
++                l.gpa.free(k.consts);
++            }
++            l.items.clearRetainingCapacity();
++        }
++    }.reset;
++    const t: Tri = .{ .log = &log, .native_indexer = &runner };
++    const k4: IndexK = .{ .fp4 = .{ .codes = 0x2000, .scales = 0x3000 } };
++
++    // Prompt keys + tmax, rows > 16: the native scorer, no AOT launch.
++    try indexScore(t, 0x1000, k4, 0x4000, 0x5000, 4096, 0x6000, null, true, 0x7000, false, 2048, 32, 128);
++    try std.testing.expectEqual(@as(usize, 1), Fake.calls);
++    try std.testing.expectEqual(@as(usize, 0), log.items.items.len);
++    try std.testing.expect(Fake.last.?.keys and Fake.last.?.has_tmax and !Fake.last.?.has_base);
++    try std.testing.expectEqual(@as(u32, 64), Fake.last.?.nt);
++
++    // Prompt fp32 scores, rows <= 16: also native (the kernel handles any row count).
++    Fake.calls = 0;
++    try indexScore(t, 0x1000, k4, 0x4000, 0x5000, 100, 0x6000, null, false, null, false, 8, 32, 128);
++    try std.testing.expectEqual(@as(usize, 1), Fake.calls);
++    try std.testing.expectEqual(@as(usize, 0), log.items.items.len);
++    try std.testing.expect(!Fake.last.?.keys and !Fake.last.?.has_tmax);
++    try std.testing.expectEqual(@as(u32, 2), Fake.last.?.nt);
++
++    // Decode index_keys with base + candidate mask + tmax: native, including the pruned dead-tile padding.
++    Fake.calls = 0;
++    try indexKeys(t, 0x1000, k4, 0x4000, 0x5000, 1000, 0x8000, .{ .mask = 0x9000, .stride = 125 }, 8, 0xa000, 0, 0x6000, 16, 32, 128);
++    try std.testing.expectEqual(@as(usize, 1), Fake.calls);
++    try std.testing.expectEqual(@as(usize, 0), log.items.items.len);
++    try std.testing.expect(Fake.last.?.has_base and Fake.last.?.has_cand and Fake.last.?.has_tmax);
++    try std.testing.expectEqual(@as(u32, 125), Fake.last.?.cs);
++    try std.testing.expectEqual(@as(u32, 8), Fake.last.?.cb);
++
++    // BF16 keys: unsupported -> the AOT _index_score_rows launch, no native call.
++    Fake.calls = 0;
++    const kb: IndexK = .{ .bf16 = 0x2000 };
++    try indexScore(t, 0x1000, kb, 0x4000, 0x5000, 4096, 0x6000, null, true, 0x7000, false, 2048, 32, 128);
++    try std.testing.expectEqual(@as(usize, 0), Fake.calls);
++    try std.testing.expectEqual(@as(usize, 1), log.items.items.len);
++    try std.testing.expectEqualStrings("_index_score_rows", log.items.items[0].name);
++
++    // Wrong IH: fallback to the AOT rows kernel; wrong ID: fallback to the AOT decode-row kernel.
++    resetLog(&log);
++    try indexScore(t, 0x1000, k4, 0x4000, 0x5000, 4096, 0x6000, null, true, 0x7000, false, 2048, 16, 128);
++    try std.testing.expectEqual(@as(usize, 0), Fake.calls);
++    try std.testing.expectEqual(@as(usize, 1), log.items.items.len);
++    try std.testing.expectEqualStrings("_index_score_rows", log.items.items[0].name);
++    resetLog(&log);
++    try indexScore(t, 0x1000, k4, 0x4000, 0x5000, 100, 0x6000, null, false, null, false, 8, 32, 64);
++    try std.testing.expectEqual(@as(usize, 0), Fake.calls);
++    try std.testing.expectEqual(@as(usize, 1), log.items.items.len);
++    try std.testing.expectEqualStrings("_index_score", log.items.items[0].name);
++
++    // index_keys_cand keeps the AOT _index_score_cand kernel.
++    resetLog(&log);
++    try indexKeysCand(t, 0x1000, k4, 0x4000, 0x5000, 1000, 0xb000, 125, 125, 8, 0x8000, 0x6000, 16, 32, 128);
++    try std.testing.expectEqual(@as(usize, 0), Fake.calls);
++    try std.testing.expectEqual(@as(usize, 1), log.items.items.len);
++    try std.testing.expectEqualStrings("_index_score_cand", log.items.items[0].name);
++}
