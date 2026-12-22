@@ -1,0 +1,448 @@
+diff --git a/zig/src/families/dsv41/lanes_main.zig b/zig/src/families/dsv41/lanes_main.zig
+index 2e46f0f..55abd12 100644
+--- a/zig/src/families/dsv41/lanes_main.zig
++++ b/zig/src/families/dsv41/lanes_main.zig
+@@ -115,6 +115,7 @@ pub fn main(init: std.process.Init) !u8 {
+     };
+     o.window_rows = try dsv41.prompt_rows.windowFromEnv();
+     o.gemm_rows = try dsv41.prompt_rows.gemmFromEnv();
++    o.gather_overlap = dsv41.prompt.gatherOverlapEnabled();
+     var requests_file: ?[]const u8 = null;
+     var parallel: ?usize = null; // default: every stream of the pool
+     var arena_gib: ?usize = null;
+diff --git a/zig/src/families/dsv41/layer_main.zig b/zig/src/families/dsv41/layer_main.zig
+index c2b0bbe..51317a8 100644
+--- a/zig/src/families/dsv41/layer_main.zig
++++ b/zig/src/families/dsv41/layer_main.zig
+@@ -873,14 +873,14 @@ fn runChunk(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *co
+         if (checked and !try run.check(try std.fmt.bufPrint(&label_buf, "L{d} attention in", .{li}), att, ch.x)) return false;
+         prompt.attention(eng, ch, caches, shared, li, rings[li], floor, kv_done != null and kv_done.? == li) catch |err| return report(w_out, rank, li, "attention", err);
+         if (checked and !try run.check(try std.fmt.bufPrint(&label_buf, "L{d} attention partial", .{li}), fx.find(after, "Model.attention_k", l, "out"), ch.pa)) return false;
+-        try prompt.gather(eng, ch, ch.pa, ch.ga);
++        try prompt.gather(eng, ch, ch.pa, ch.ga, .attn);
+         if (checked and !try run.check(try std.fmt.bufPrint(&label_buf, "L{d} attention gather", .{li}), fx.find(att.?.call, "Comm.gather", null, "out"), ch.ga)) return false;
+         prompt.ffnMixes(eng, ch, li) catch |err| return report(w_out, rank, li, "ffn mixes", err);
+         const mo: ?*const Point = if (checked) (fx.find(att.?.call, "Model.moe", l, "in2") orelse return report(w_out, rank, li, "moe fixture", error.NoLayerFixture)) else null;
+         if (checked and !try run.check(try std.fmt.bufPrint(&label_buf, "L{d} moe in", .{li}), mo, ch.x)) return false;
+         prompt.moe(eng, ch, li) catch |err| return report(w_out, rank, li, "moe", err);
+         if (checked and !try run.check(try std.fmt.bufPrint(&label_buf, "L{d} moe partial", .{li}), fx.find(att.?.call, "Model.moe", l, "out"), ch.pm)) return false;
+-        try prompt.gather(eng, ch, ch.pm, ch.gm);
++        try prompt.gather(eng, ch, ch.pm, ch.gm, .moe);
+         if (checked) {
+             const mg = fx.find(mo.?.call, "Comm.gather", null, "out") orelse return report(w_out, rank, li, "moe gather fixture", error.NoLayerFixture);
+             if (!try run.check(try std.fmt.bufPrint(&label_buf, "L{d} moe gather", .{li}), mg, ch.gm)) return false;
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index 6e5ec15..0adbcaf 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -131,6 +131,7 @@ pub const Options = struct {
+     window_rows: usize = prompt_rows.default_window, // a chunk under these rows takes the MoE decode window (TF_DS_PROMPT_WINDOW_ROWS; every rank alike)
+     gemm_rows: usize = prompt_rows.default_gemm, // a chunk over these rows takes the prefill GEMM (TF_DS_PROMPT_GEMM_ROWS; every rank alike)
+     slice_layers: usize = 0, // a chunk's layers between decode rounds (TF_DS_PREFILL_SLICE; rank 0's: a follower runs the slices its frames name; 0: the whole chunk)
++    gather_overlap: bool = false, // TF_DS_GATHER_OVERLAP=1: split the prompt partial all-gathers over a side stream, overlapped with the mixes
+     streams: usize = draft.default_streams, // the pool's streams (--parallel; the four-node lane's 16)
+     round_ms: ?[]const f64 = null, // the lane core's round costs by rows (TF_DS_ROUND_MS; null: the served ROUND_MS)
+     vision_bias: ?[]const u8 = null, // gate_bias_vl.safetensors (null: the kit's vision/): the image-span routing bias
+@@ -441,6 +442,11 @@ pub const Model = struct {
+         m.eng.window_rows = m.window_rows;
+         m.eng.gemm_rows = m.gemm_rows;
+         m.eng.plain_rows = o.plain_rows;
++        m.eng.gather_overlap = o.gather_overlap;
++        if (o.gather_overlap) {
++            try prompt.initGatherSide(&m.eng);
++            errdefer prompt.dropGatherSide(&m.eng);
++        }
+         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, chunk_rows, m.request_cap);
+         errdefer if (m.kvs) |*x| x.k.unload(); // (registered before the load: nothing between them leaks it)
+         if (mode != .off) {
+@@ -577,7 +583,7 @@ pub const Model = struct {
+     /// (the follower lane has no --context). Ranks on different prompt rows refuse too (PromptRowsMismatch): they would
+     /// launch different kernels for one chunk and sum wrong partials.
+     fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize) !Agreed {
+-        const n: usize = 6;
++        const n: usize = 7;
+         const bad_setting: u64 = 0xff;
+         const mine = [n]u64{
+             if (want_mode) |x| @backingInt(x) else |_| bad_setting,
+@@ -586,6 +592,7 @@ pub const Model = struct {
+             o.round_rows,
+             o.window_rows,
+             o.gemm_rows,
++            @intFromBool(o.gather_overlap),
+         };
+         var dev = try cuda.DeviceBuffer.alloc(m.ctx.d, (1 + o.world) * n * 8);
+         defer dev.free();
+@@ -603,6 +610,7 @@ pub const Model = struct {
+             if (r[0] == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
+             if (r[0] != all[0][0] or r[1] != all[0][1] or r[3] != all[0][3]) return error.KvShardMismatch;
+             if (r[4] != all[0][4] or r[5] != all[0][5]) return error.PromptRowsMismatch;
++            if (r[6] != all[0][6]) return error.GatherOverlapMismatch;
+             if (r[2] != 0 and all[0][2] != 0 and r[2] != all[0][2]) return error.KvShardMismatch;
+         }
+         const window = if (own_window) |w| w else if (all[0][2] != 0) all[0][2] else pool;
+@@ -743,6 +751,7 @@ pub const Model = struct {
+         m.rd.dropSide(&m.eng);
+         m.rd.dropPrefetch();
+         m.rd.dropShard();
++        prompt.dropGatherSide(&m.eng);
+         if (m.aio) |x| x.deinit();
+         if (m.paio) |x| x.deinit();
+         if (m.paio2) |x| x.deinit();
+@@ -1503,13 +1512,13 @@ pub const Model = struct {
+             if (pt) |t| try t.mark(m.stream, .mix_attn);
+             try prompt.attention(e, ch, &m.view, &rs.shared, li, m.ring_view[li], rs.floor, rs.kv_done != null and rs.kv_done.? == li);
+             if (pt) |t| try t.mark(m.stream, .attn);
+-            try prompt.gather(e, ch, ch.pa, ch.ga);
++            try prompt.gather(e, ch, ch.pa, ch.ga, .attn);
+             if (pt) |t| try t.mark(m.stream, .gather_a);
+             try prompt.ffnMixes(e, ch, li);
+             if (pt) |t| try t.mark(m.stream, .mix_ffn);
+             try prompt.moe(e, ch, li);
+             if (pt) |t| try t.mark(m.stream, .moe);
+-            try prompt.gather(e, ch, ch.pm, ch.gm);
++            try prompt.gather(e, ch, ch.pm, ch.gm, .moe);
+             if (pt) |t| try t.mark(m.stream, .gather_m);
+             prompt.endLayer(ch);
+         }
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+index 4501ce8..b8d4363 100644
+--- a/zig/src/families/dsv41/native.zig
++++ b/zig/src/families/dsv41/native.zig
+@@ -256,6 +256,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         .round_ms = if (getenv("TF_DS_ROUND_MS")) |v| lanes_mod.parseMs(std.heap.page_allocator, v) catch return error.BadRoundMs else null,
+         .streams = if (getenv("TF_DS_STREAMS")) |v| std.fmt.parseInt(usize, v, 10) catch return error.BadStreams else model.max_streams_default,
+         .slice_layers = if (getenv(model.slice_env)) |v| model.parseSliceLayers(v) catch return error.BadSliceLayers else 0,
++        .gather_overlap = prompt.gatherOverlapEnabled(),
+     };
+     st.m = try model.Model.open(gpa, io, ctx, mo);
+     errdefer st.m.close();
+@@ -671,6 +672,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.BadPromptWindowRows => rows_mod.window_hint,
+         error.BadPromptGemmRows => rows_mod.gemm_hint,
+         error.PromptRowsMismatch => "TF_DS_PROMPT_WINDOW_ROWS / TF_DS_PROMPT_GEMM_ROWS: the ranks run different prompt paths; set them alike on every rank (tf-dsv41-lanes reads them too)",
++        error.GatherOverlapMismatch => "TF_DS_GATHER_OVERLAP: the ranks differ; set it alike on every rank (tf-dsv41-lanes reads it too)",
+         error.BadRoundRows => "TF_DS_ROUND_ROWS: a round's rows at most, 16 .. 48",
+         error.BadPassRows => "TF_DS_PASS_ROWS: a multiple of 2,048 from 2,048 to the build's pass rows; TF_DS_PASS_FROM: a position",
+         error.BadGraphCap => "TF_DS_GRAPH_CAP: the captured CUDA graphs kept at most, a count (0: all)",
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index 5954044..30bc990 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -188,6 +188,12 @@ pub const Engine = struct {
+     two: ?*const prompt2d.Two = null, // a node of the four-node 2D split (prompt2d.zig); `world` stays TP2's
+     ring: ?*rdma.Ring = null, // TP2: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
+     kv: ?*shard_ops.KvShard = null, // TF_DS_KV_SHARD: the parts, the decode mode, the fetch kernels (null: replicated)
++    // TF_DS_GATHER_OVERLAP=1: the prompt pass's attention/MoE partial all-gathers run on a side stream, split in two
++    // row halves, and overlap the next mix's second half (lossless: the same fp32 bytes, same kernels' arithmetic)
++    gather_overlap: bool = false,
++    gside: ?cuda.Stream = null,
++    gfork: ?cuda.Event = null,
++    gev: [2]?cuda.Event = .{ null, null },
+ 
+     /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank: the RDMA ring when the engine has
+     /// one and the slice fits a slot (whole float4s), else NCCL. The same bytes either way.
+@@ -222,8 +228,15 @@ fn overlap(sp: Span, start: usize, n: usize) ?[2]usize {
+     return if (lo < hi) .{ lo - start, hi - start } else null;
+ }
+ 
++/// Which partial a TF_DS_GATHER_OVERLAP split all-gather holds: the attention partial (consumed by ffnMixes) or the
++/// MoE partial (consumed by the next layer's attnMixes).
++pub const GatherKind = enum { none, attn, moe };
++
+ pub const Chunk = struct {
+     cap: usize,
++    gather_split: bool = false, // ga/gm hold two contiguous [world, half, D] blocks (TF_DS_GATHER_OVERLAP)
++    gather_half: usize = 0,
++    gather_kind: GatherKind = .none,
+     spans: []const Span = &.{}, // the prompt's image spans (absolute positions)
+     img_rows: u64 = 0, // bf16 [span tokens, D]: their rows
+     pick_vl: u64 = 0, // int32 [cap, slots]: the routing of span rows with the image bias, before it joins pick
+@@ -392,6 +405,9 @@ pub const Chunk = struct {
+         ch.n = 0;
+         ch.start = 0;
+         ch.pending = false;
++        ch.gather_split = false;
++        ch.gather_half = 0;
++        ch.gather_kind = .none;
+         ch.ids = try a.take(cap * 8);
+         ch.pos0 = try a.take(cap * 8);
+         ch.pos1 = try a.take(cap * 8);
+@@ -1007,14 +1023,76 @@ fn swapStreams(ch: *Chunk, src: u64) void {
+     ch.h = src;
+ }
+ 
++/// TF_DS_GATHER_OVERLAP=1 (opt-in, default off): the attention and MoE partial all-gathers run in two row halves on
++/// `e.gside` while the main stream runs the previous/next half's mixes. Lossless: each row's gathered bytes, addition
++/// order and mix arithmetic are the served ones; the halves are a [world, half, D] block each inside the same buffer.
++pub fn gatherOverlapFlag(v: ?[]const u8) bool {
++    return std.mem.eql(u8, v orelse return false, "1");
++}
++
++pub fn gatherOverlapEnabled() bool {
++    const v = std.c.getenv("TF_DS_GATHER_OVERLAP") orelse return false;
++    return gatherOverlapFlag(std.mem.span(v));
++}
++
++/// The row half of a split gather, or null when the chunk does not take the overlap path (TP2 only, a side stream, a
++/// whole 16-row multiple of at least 64 rows, half a whole 8-row hc_pf_rb group).
++pub fn gatherSplitHalf(n: usize, world: usize, two: bool, has_side: bool) ?usize {
++    if (two or world != 2 or !has_side) return null;
++    if (n < 128 or n % 16 != 0) return null;
++    const half = n / 2;
++    if (half < 64 or half % 8 != 0) return null;
++    return half;
++}
++
++/// The gather side stream and its three events, created at Model.open when the switch is on.
++pub fn initGatherSide(e: *Engine) !void {
++    if (!e.gather_overlap or e.gside != null) return;
++    var s = try cuda.Stream.init(e.d, true);
++    errdefer s.deinit();
++    var fork = try cuda.Event.init(e.d, false);
++    errdefer fork.deinit();
++    var ev0 = try cuda.Event.init(e.d, false);
++    errdefer ev0.deinit();
++    var ev1 = try cuda.Event.init(e.d, false);
++    errdefer ev1.deinit();
++    e.gside = s;
++    e.gfork = fork;
++    e.gev = .{ ev0, ev1 };
++}
++
++pub fn dropGatherSide(e: *Engine) void {
++    if (e.gside) |*s| {
++        s.synchronize() catch {};
++        s.deinit();
++        e.gside = null;
++    }
++    for (&e.gev) |*ev| if (ev.*) |*x| {
++        x.deinit();
++        ev.* = null;
++    };
++    if (e.gfork) |*x| {
++        x.deinit();
++        e.gfork = null;
++    }
++}
++
+ /// Layer `li`'s attention mixes: x = RMSNorm of the streams mixed by pre, pre_a / post / comb from their own mixes;
+-/// with a pending MoE gather, hc_pre_pf posts it into the streams first.
++/// with a pending MoE gather, hc_pre_pf posts it into the streams first. With TF_DS_GATHER_OVERLAP the pending gather
++/// was split in two halves on the side stream: wait the first half, mix it while the second gathers, then mix the
++/// second (the same per-row bits as one launch; hc_mix_pf's RB=8 grouping is preserved by the half's 8-row multiple).
+ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
+     const lay = e.w.layers[li];
+     const c = e.c;
+     if (ch.pending) {
+-        const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, .{ .gathered = ch.gm, .world = e.world, .h_out = ch.h_alt }, ch.n, c.hidden);
+-        swapStreams(ch, src);
++        if (ch.gather_split and ch.gather_kind == .moe) {
++            try mixHalvesPosted(e, ch, li, .moe, ch.gm);
++            ch.gather_split = false;
++            ch.gather_kind = .none;
++        } else {
++            const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, .{ .gathered = ch.gm, .world = e.world, .h_out = ch.h_alt }, ch.n, c.hidden);
++            swapStreams(ch, src);
++        }
+         ch.pending = false;
+     } else {
+         try tri_basic.hcPre(e.t, ch.h, lay.hc_attn[0], lay.hc_attn[1], lay.hc_attn[2], ch.pre, lay.attn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_a, ch.post, ch.comb, ch.part, ch.n, c.hidden);
+@@ -1596,17 +1674,110 @@ pub fn scale(hd: usize) f32 {
+     return @floatCast(std.math.pow(f64, @floatFromInt(hd), -0.5));
+ }
+ 
+-/// Comm.gather: [world, n, D] fp32 of every rank's partial, in rank order.
+-pub fn gather(e: *const Engine, ch: *const Chunk, src: u64, dst: u64) !void {
++/// Comm.gather: [world, n, D] fp32 of every rank's partial, in rank order. With TF_DS_GATHER_OVERLAP the all-gather is
++/// split in two row halves on the side stream (each a contiguous [world, half, D] block in `dst`), returning before
++/// the halves complete; ffnMixes/attnMixes wait and consume them, and postPending handles the tap/Engram/head paths.
++pub fn gather(e: *const Engine, ch: *Chunk, src: u64, dst: u64, kind: GatherKind) !void {
+     if (e.two) |t| return t.quarters(e, src, dst, ch.n, t.ow, 4); // 2D: the same [2, n, D] from the four quarters
++    if (e.gather_overlap) {
++        if (gatherSplitHalf(ch.n, e.world, e.two != null, e.gside != null)) |half| {
++            const gs = e.gside.?;
++            const d = e.c.hidden;
++            const count = half * d;
++            try e.gfork.?.record(e.s);
++            try gs.wait(e.gfork.?);
++            try e.comm.allGather(src, dst, count, .f32, gs);
++            try e.gev[0].?.record(gs);
++            const second = dst + @as(u64, e.world) * @as(u64, half) * @as(u64, d) * 4;
++            try e.comm.allGather(src + @as(u64, half) * @as(u64, d) * 4, second, count, .f32, gs);
++            try e.gev[1].?.record(gs);
++            ch.gather_split = true;
++            ch.gather_half = half;
++            ch.gather_kind = kind;
++            return;
++        }
++    }
+     try e.comm.allGather(src, dst, ch.n * e.c.hidden, .f32, e.s);
++    ch.gather_split = false;
++    ch.gather_half = 0;
++    ch.gather_kind = kind;
++}
++
++/// The posted mixes of a split gather in two halves: wait the first half, run its hcPrePf (which posts that half's
++/// gathered partials and computes x / pre_out / post / comb / part), wait the second half and run it; then swap the
++/// streams once. The half's `rows = half` makes hc_mix_pf's G plane stride `half * D`, matching the contiguous block.
++fn mixHalvesPosted(e: *const Engine, ch: *Chunk, li: usize, kind: GatherKind, gathered_base: u64) !void {
++    const c = e.c;
++    const lay = e.w.layers[li];
++    const n = ch.n;
++    const half = ch.gather_half;
++    const d = c.hidden;
++    const hc = c.hc;
++    if (half * 2 != n or (kind != .attn and kind != .moe)) return error.GatherSplitMismatch;
++    const is_ffn = kind == .attn; // attention partials -> ffnMixes; MoE partials -> attnMixes
++    const fn_w = if (is_ffn) lay.hc_ffn else lay.hc_attn;
++    const norm_w = if (is_ffn) lay.ffn_norm else lay.attn_norm;
++    const pre_in_base = if (is_ffn) ch.pre_a else ch.pre;
++    const pre_out_base = if (is_ffn) ch.pre_f else ch.pre_a;
++    try e.s.wait(e.gev[0].?);
++    var i: usize = 0;
++    while (i < 2) : (i += 1) {
++        if (i == 1) try e.s.wait(e.gev[1].?);
++        const off = i * half;
++        const g = gathered_base + @as(u64, i) * @as(u64, e.world) * @as(u64, half) * @as(u64, d) * 4;
++        const h = ch.h + off * hc * d * 2;
++        const h_out = ch.h_alt + off * hc * d * 2;
++        const pre_in = pre_in_base + off * hc * 4;
++        const xout = ch.x + off * d * 2;
++        const pre_out = pre_out_base + off * hc * 4;
++        const post = ch.post + off * hc * 4;
++        const comb = ch.comb + off * hc * hc * 4;
++        const part = ch.part + off * tri_basic.hc_blocks * 32 * 4;
++        _ = try tri_hc.hcPrePf(e.t, h, fn_w[0], fn_w[1], fn_w[2], pre_in, norm_w, c.eps, c.hc_eps, c.hc_iters, xout, pre_out, post, comb, part, .{ .gathered = g, .world = e.world, .h_out = h_out }, half, d);
++    }
++    swapStreams(ch, ch.h_alt);
++}
++
++/// Posts a pending MoE gather into the streams (hc_post) for the paths that do not fuse it into attnMixes (Engram,
++/// tap, head); with TF_DS_GATHER_OVERLAP it waits the side-stream gather and posts each half with its own G stride.
++fn postPending(e: *const Engine, ch: *Chunk) !void {
++    if (!ch.pending) return;
++    const c = e.c;
++    const n = ch.n;
++    const d = c.hidden;
++    const hc = c.hc;
++    if (ch.gather_split and ch.gather_kind == .moe) {
++        try e.s.wait(e.gev[1].?);
++        const half = ch.gather_half;
++        if (half * 2 != n) return error.GatherSplitMismatch;
++        var i: usize = 0;
++        while (i < 2) : (i += 1) {
++            const off = i * half;
++            const g = ch.gm + @as(u64, i) * @as(u64, e.world) * @as(u64, half) * @as(u64, d) * 4;
++            const h = ch.h + off * hc * d * 2;
++            try tri_basic.hcPostRows(e.t, g, half * d, h, ch.post + off * hc * 4, ch.comb + off * hc * hc * 4, h, e.world, half, d);
++        }
++        ch.gather_split = false;
++        ch.gather_kind = .none;
++    } else {
++        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, n, d);
++        ch.gather_kind = .none;
++    }
++    ch.pending = false;
+ }
+ 
+ /// Layer `li`'s FFN mixes: hc_pre_pf with the gathered attention partials posted into the streams first; x the MoE's
+-/// input rows, pre_f / post / comb the FFN's.
++/// input rows, pre_f / post / comb the FFN's. With TF_DS_GATHER_OVERLAP the attention gather is split in two halves:
++/// wait the first, mix it while the second gathers, wait the second, mix it.
+ pub fn ffnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
+     const lay = e.w.layers[li];
+     const c = e.c;
++    if (ch.gather_split and ch.gather_kind == .attn) {
++        try mixHalvesPosted(e, ch, li, .attn, ch.ga);
++        ch.gather_split = false;
++        ch.gather_kind = .none;
++        return;
++    }
+     const src = try tri_hc.hcPrePf(e.t, ch.h, lay.hc_ffn[0], lay.hc_ffn[1], lay.hc_ffn[2], ch.pre_a, lay.ffn_norm, c.eps, c.hc_eps, c.hc_iters, ch.x, ch.pre_f, ch.post, ch.comb, ch.part, .{ .gathered = ch.ga, .world = e.world, .h_out = ch.h_alt }, ch.n, c.hidden);
+     swapStreams(ch, src);
+ }
+@@ -1881,10 +2052,7 @@ pub fn engramApply(e: *const Engine, ch: *Chunk, eh: *EngramHost, li: usize, seq
+     const ew = lay.engram_wkv orelse return;
+     const c = e.c;
+     const n = ch.n;
+-    if (ch.pending) {
+-        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, n, c.hidden);
+-        ch.pending = false;
+-    }
++    try postPending(e, ch);
+     const li32: u16 = @intCast(li);
+     const l = std.mem.indexOfScalar(u16, c.engram_layers.slice(), li32) orelse return error.NotAnEngramLayer;
+     const t = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
+@@ -2066,10 +2234,7 @@ pub fn replayCut(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
+ /// then h.to(fp32).mean(1).to(bf16) into tap j's rows.
+ pub fn tap(e: *const Engine, ch: *Chunk, j: usize) !void {
+     const c = e.c;
+-    if (ch.pending) {
+-        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, ch.n, c.hidden);
+-        ch.pending = false;
+-    }
++    try postPending(e, ch);
+     try e.exact.hcMean4(e.s, ch.h, ch.taps + j * ch.cap * c.hidden * 2, c.hidden, ch.n, c.hidden);
+ }
+ 
+@@ -2084,10 +2249,7 @@ pub fn tapRows(e: *const Engine, ch: *const Chunk, j: usize) u64 {
+ pub fn head(e: *const Engine, ch: *Chunk) !void {
+     const c = e.c;
+     const n = ch.n;
+-    if (ch.pending) {
+-        try tri_basic.hcPost(e.t, ch.gm, ch.h, ch.post, ch.comb, ch.h, e.world, n, c.hidden);
+-        ch.pending = false;
+-    }
++    try postPending(e, ch);
+     const last_h = ch.h + (n - 1) * c.hc * c.hidden * 2;
+     const last_pre = ch.pre + (n - 1) * c.hc * 4;
+     try tri_basic.collapseNorm(e.t, last_h, last_pre, e.w.norm, ch.head_x, c.eps, 1, c.hidden);
+@@ -2114,6 +2276,26 @@ test "hd ** -0.5 as the served build passes it" {
+     try std.testing.expectEqual(@as(u32, 0x3d3504f3), @as(u32, @bitCast(scale(512))));
+ }
+ 
++test "TF_DS_GATHER_OVERLAP: flag, eligibility and half layout" {
++    try std.testing.expect(gatherOverlapFlag("1"));
++    for ([_]?[]const u8{ null, "", "0", "2", "on", "true", " 1", "1 " }) |v| try std.testing.expect(!gatherOverlapFlag(v));
++    try std.testing.expectEqual(@as(?usize, 2048), gatherSplitHalf(4096, 2, false, true));
++    try std.testing.expectEqual(@as(?usize, 1024), gatherSplitHalf(2048, 2, false, true));
++    try std.testing.expectEqual(@as(?usize, 64), gatherSplitHalf(128, 2, false, true));
++    try std.testing.expectEqual(@as(?usize, null), gatherSplitHalf(64, 2, false, true));
++    try std.testing.expectEqual(@as(?usize, null), gatherSplitHalf(65, 2, false, true));
++    try std.testing.expectEqual(@as(?usize, null), gatherSplitHalf(100, 2, false, true));
++    try std.testing.expectEqual(@as(?usize, null), gatherSplitHalf(4096, 2, true, true));
++    try std.testing.expectEqual(@as(?usize, null), gatherSplitHalf(4096, 4, false, true));
++    try std.testing.expectEqual(@as(?usize, null), gatherSplitHalf(4096, 2, false, false));
++    // two [world, half, D] half blocks occupy exactly the [world, n, D] buffer
++    const n: usize = 4096;
++    const d: usize = 5120;
++    const half = gatherSplitHalf(n, 2, false, true).?;
++    try std.testing.expectEqual(@as(usize, 2 * n * d * 4), 2 * (2 * half * d * 4));
++    try std.testing.expectEqual(@as(usize, 2 * half * d * 4), @as(usize, 2) * half * d * 4);
++}
++
+ /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
+ fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
+     std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
+diff --git a/zig/src/families/dsv41/tri_basic.zig b/zig/src/families/dsv41/tri_basic.zig
+index 66cb347..59ef8f0 100644
+--- a/zig/src/families/dsv41/tri_basic.zig
++++ b/zig/src/families/dsv41/tri_basic.zig
+@@ -25,9 +25,15 @@ pub fn hcPre(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm
+     }, &.{ ci("D", d), ci("NB", hc_blocks), ci("ITERS", iters), ci("BLOCK", 1024) });
+ }
+ 
+-/// hc_post: gathered [world, R, D] fp32 partials, h [R, 4, D] bf16 -> out [R, 4, D] (may alias h).
++/// hc_post: gathered [world, R, D] fp32 partials, h [R, 4, D] bf16 -> out [R, 4, D] (may alias h). `rs` is the
++/// gathered planes' row stride in elements (rows * d for one contiguous [world, rows, d] gather; half * d when a
++/// split all-gather's half block is posted, TF_DS_GATHER_OVERLAP).
++pub fn hcPostRows(t: Tri, gathered: u64, rs: usize, h: u64, post: u64, comb: u64, out: u64, world: usize, rows: usize, d: usize) !void {
++    try t.run("_hc_post", .{ u(rows), u(d / 1024), 1 }, &.{ p("G", "*fp32", gathered), aot.int("RS", @intCast(rs)), p("X", "*bf16", h), p("XOUT", "*bf16", out), p("POST", "*fp32", post), p("COMB", "*fp32", comb) }, &.{ ci("D", d), ci("WORLD", world), ci("BLOCK", 1024), t.pdlConst() });
++}
++
+ pub fn hcPost(t: Tri, gathered: u64, h: u64, post: u64, comb: u64, out: u64, world: usize, rows: usize, d: usize) !void {
+-    try t.run("_hc_post", .{ u(rows), u(d / 1024), 1 }, &.{ p("G", "*fp32", gathered), aot.int("RS", @intCast(rows * d)), p("X", "*bf16", h), p("XOUT", "*bf16", out), p("POST", "*fp32", post), p("COMB", "*fp32", comb) }, &.{ ci("D", d), ci("WORLD", world), ci("BLOCK", 1024), t.pdlConst() });
++    return hcPostRows(t, gathered, rows * d, h, post, comb, out, world, rows, d);
+ }
+ 
+ /// rmsnorm: x [R, D] (row stride xs) bf16 -> out [R, D] (row stride os) bf16.
