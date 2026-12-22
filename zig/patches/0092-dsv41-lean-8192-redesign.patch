@@ -1,0 +1,645 @@
+diff --git a/zig/src/families/dsv41/engram_dedup.zig b/zig/src/families/dsv41/engram_dedup.zig
+index 173c763..531422e 100644
+--- a/zig/src/families/dsv41/engram_dedup.zig
++++ b/zig/src/families/dsv41/engram_dedup.zig
+@@ -11,8 +11,8 @@
+ const std = @import("std");
+ const engram = @import("engram.zig");
+ 
+-/// Chunk rows covered by a plan (model.chunk_rows = 4096).
+-pub const max_rows = 4096;
++/// Chunk rows covered by a plan (model.chunk_rows = 4096; TF_DS_LEAN_8192 widens the pass to 8192).
++pub const max_rows = 8192;
+ pub const min_saved_rows = 32;
+ pub const max_unique_pct = 95;
+ const table_cap = 2 * max_rows;
+diff --git a/zig/src/families/dsv41/exl3_experts.zig b/zig/src/families/dsv41/exl3_experts.zig
+index 646f82e..f95bd86 100644
+--- a/zig/src/families/dsv41/exl3_experts.zig
++++ b/zig/src/families/dsv41/exl3_experts.zig
+@@ -194,9 +194,17 @@ fn i32a(a: *cuda.Args, v: usize) void {
+ /// wts fp32 [R, slots] contiguous; every pick an expert id (the shared expert is the last).
+ /// TF_DS_MOE_PREFILL_FP8=1: moe_prefill_fp8's E4M3 path serves the call once its self-check has passed (see that file);
+ /// a call it cannot take, a launch error or a failed check falls back to the bf16 path here.
++/// `sc.rows` is the bf16 scratch's tile cap (TF_DS_LEAN_8192 keeps it at 4,096 even when the pass is 8,192 rows); the
++/// bf16 path (self-check reference or fallback) is tiled in even <= sc.rows pieces, each row keeping its served bits.
+ pub fn prompt(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+-    if (moe_fp8.plan(ex, sc.rows, sc.slots, r, x_stride)) |pl| {
+-        if (moe_fp8.prepare(ex, s, sc.rows, sc.slots)) {
++    return promptRows(k, s, ex, sc, sc.rows, x, x_stride, pick, wts, out, r, limit);
++}
++
++/// prompt with the FP8 MoE's row cap separate from the bf16 scratch's: `moe_rows` sizes the FP8 path (the whole pass,
++/// 8,192 rows in TF_DS_LEAN_8192) while `sc.rows` bounds the bf16 tiles.
++pub fn promptRows(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: Scratch, moe_rows: usize, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
++    if (moe_fp8.plan(ex, moe_rows, sc.slots, r, x_stride)) |pl| {
++        if (moe_fp8.prepare(ex, s, moe_rows, sc.slots)) {
+             const prof = moe_fp8.profileOn();
+             const verify = moe_fp8.wantsReference();
+             var t0: u64 = 0;
+@@ -210,7 +218,7 @@ pub fn prompt(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: Scratc
+                     try s.synchronize();
+                     t0 = moe_fp8.nowNs();
+                 }
+-                try promptBf16(k, s, ex, sc, x, x_stride, pick, wts, out, r, limit);
++                try promptBf16Tiled(k, s, ex, sc, x, x_stride, pick, wts, out, r, limit);
+                 if (prof) {
+                     try s.synchronize();
+                     t1 = moe_fp8.nowNs();
+@@ -236,7 +244,33 @@ pub fn prompt(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: Scratc
+             if (verify) return; // out holds the bf16 reference's result
+         }
+     }
+-    return promptBf16(k, s, ex, sc, x, x_stride, pick, wts, out, r, limit);
++    return promptBf16Tiled(k, s, ex, sc, x, x_stride, pick, wts, out, r, limit);
++}
++
++/// How a bf16 MoE call over `r` rows splits into tiles of at most `max_rows` (the scratch cap): one tile when it fits,
++/// otherwise an even split into ceil(r / max_rows) tiles, each at least exact_rows (64) so the prompt kernel takes it.
++pub const TilePlan = struct { n: usize, base: usize, rem: usize };
++
++pub fn tilePlan(r: usize, max_rows: usize) !TilePlan {
++    if (max_rows == 0 or r == 0) return error.NotAPromptChunk;
++    if (r <= max_rows) return .{ .n = 1, .base = r, .rem = 0 };
++    const n = (r + max_rows - 1) / max_rows;
++    const base = r / n;
++    if (base < exact_rows) return error.NotAPromptChunk;
++    return .{ .n = n, .base = base, .rem = r % n };
++}
++
++fn promptBf16Tiled(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
++    const plan = try tilePlan(r, sc.rows);
++    if (plan.n == 1) return promptBf16(k, s, ex, sc, x, x_stride, pick, wts, out, r, limit);
++    const slots = sc.slots;
++    const d: usize = ex.dims;
++    var r0: usize = 0;
++    for (0..plan.n) |ti| {
++        const tile = plan.base + @intFromBool(ti < plan.rem);
++        try promptBf16(k, s, ex, sc, x + r0 * x_stride * 2, x_stride, pick + r0 * slots * 4, wts + r0 * slots * 4, out + r0 * d * 4, tile, limit);
++        r0 += tile;
++    }
+ }
+ 
+ fn promptBf16(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: Scratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+@@ -489,6 +523,26 @@ test "template arguments of the served experts kernels" {
+     try std.testing.expect(!templateArgs("v", &t5));
+ }
+ 
++test "bf16 MoE scratch tiling for a wide pass (TF_DS_LEAN_8192)" {
++    try std.testing.expectEqual(TilePlan{ .n = 1, .base = 4096, .rem = 0 }, try tilePlan(4096, 4096));
++    try std.testing.expectEqual(TilePlan{ .n = 2, .base = 4096, .rem = 0 }, try tilePlan(8192, 4096));
++    try std.testing.expectEqual(TilePlan{ .n = 2, .base = 3072, .rem = 0 }, try tilePlan(6144, 4096));
++    try std.testing.expectEqual(TilePlan{ .n = 2, .base = 2050, .rem = 0 }, try tilePlan(4100, 4096));
++    const p = try tilePlan(4097, 4096);
++    try std.testing.expectEqual(@as(usize, 2), p.n);
++    try std.testing.expectEqual(@as(usize, 2048), p.base);
++    try std.testing.expectEqual(@as(usize, 1), p.rem);
++    var sum: usize = 0;
++    for (0..p.n) |ti| {
++        const tile = p.base + @intFromBool(ti < p.rem);
++        try std.testing.expect(tile <= 4096 and tile >= exact_rows);
++        sum += tile;
++    }
++    try std.testing.expectEqual(@as(usize, 4097), sum);
++    try std.testing.expectError(error.NotAPromptChunk, tilePlan(0, 4096));
++    try std.testing.expectError(error.NotAPromptChunk, tilePlan(4096, 0));
++}
++
+ test "a TP2 DeepSeek-V4.1 rank's prompt experts: settings, lists and ranges" {
+     // D 5120, I 1152, 385 experts (the shared one last), 7 slots
+     try std.testing.expectEqual([4]usize{ 8, 4, 4, 1 }, try config(5120, 1152, true));
+diff --git a/zig/src/families/dsv41/lanes_main.zig b/zig/src/families/dsv41/lanes_main.zig
+index 2e46f0f..7aab676 100644
+--- a/zig/src/families/dsv41/lanes_main.zig
++++ b/zig/src/families/dsv41/lanes_main.zig
+@@ -115,6 +115,8 @@ pub fn main(init: std.process.Init) !u8 {
+     };
+     o.window_rows = try dsv41.prompt_rows.windowFromEnv();
+     o.gemm_rows = try dsv41.prompt_rows.gemmFromEnv();
++    o.lean_wide = dsv41.prompt.leanWideEnabled();
++    const pass_rows = try dsv41.native.envPassRows(o.lean_wide);
+     var requests_file: ?[]const u8 = null;
+     var parallel: ?usize = null; // default: every stream of the pool
+     var arena_gib: ?usize = null;
+@@ -283,6 +285,7 @@ pub fn main(init: std.process.Init) !u8 {
+     const reqs = (try std.json.parseFromSliceLeaky(Requests, a, text, .{ .ignore_unknown_fields = true })).requests;
+     var ln = dsv41.lanes.Lanes.init(gpa, m);
+     defer ln.deinit();
++    ln.pass_rows = pass_rows; // TF_DS_LEAN_8192 / TF_DS_PASS_ROWS, as native.zig sets it for the server's lane core
+     // the pair's one rank_wire Leader (the spill tier and TF_DS_KV_SHARD share it), then the parts agreed with the
+     // followers before the first request
+     try dsv41.native.openPair(gpa, io, m, &ln, o, spill);
+diff --git a/zig/src/families/dsv41/layer_main.zig b/zig/src/families/dsv41/layer_main.zig
+index c2b0bbe..11d85ad 100644
+--- a/zig/src/families/dsv41/layer_main.zig
++++ b/zig/src/families/dsv41/layer_main.zig
+@@ -436,7 +436,7 @@ pub fn main(init: std.process.Init) !u8 {
+         tp2_ring = try dsv41.model.Model.openRing(gpa, &driver, try dsv41.rdma.Kernels.load(tp2_mod.?), devices.items, rank, &comm, stream);
+         eng.ring = tp2_ring;
+     }
+-    var ch = try prompt.Chunk.init(&eng, &arena, chunk_rows, tokens);
++    var ch = try prompt.Chunk.init(&eng, &arena, &arena, null, chunk_rows, tokens);
+     // a drafting recording's pool: MultiDecoder's slots (each stream's window rings and positional stores)
+     const slots: usize = if (budgets.len > 0) draft_mod.default_streams else 1;
+     const caches = try prompt.Caches.init(&eng, &arena, tokens, slots);
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index 6e5ec15..6a7e753 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -131,6 +131,7 @@ pub const Options = struct {
+     window_rows: usize = prompt_rows.default_window, // a chunk under these rows takes the MoE decode window (TF_DS_PROMPT_WINDOW_ROWS; every rank alike)
+     gemm_rows: usize = prompt_rows.default_gemm, // a chunk over these rows takes the prefill GEMM (TF_DS_PROMPT_GEMM_ROWS; every rank alike)
+     slice_layers: usize = 0, // a chunk's layers between decode rounds (TF_DS_PREFILL_SLICE; rank 0's: a follower runs the slices its frames name; 0: the whole chunk)
++    lean_wide: bool = false, // TF_DS_LEAN_8192=1: lazy 8,192-row prompt chunk growth, 4,096-row bf16 MoE tiles, lazy pool mask
+     streams: usize = draft.default_streams, // the pool's streams (--parallel; the four-node lane's 16)
+     round_ms: ?[]const f64 = null, // the lane core's round costs by rows (TF_DS_ROUND_MS; null: the served ROUND_MS)
+     vision_bias: ?[]const u8 = null, // gate_bias_vl.safetensors (null: the kit's vision/): the image-span routing bias
+@@ -191,6 +192,9 @@ pub const Model = struct {
+     ex: exact.Exact,
+     rope_buf: cuda.DeviceBuffer,
+     arena: prompt.Arena,
++    ch_arena: prompt.Arena, // TF_DS_LEAN_8192: the prompt Chunk's own arena (grown/freed on the first >4,096-row pass)
++    lean_wide: bool = false,
++    max_rows: usize = chunk_rows, // the widest prompt pass this rank's Chunk can grow to (4,096; 8,192 under TF_DS_LEAN_8192)
+     eng: prompt.Engine,
+     ch: prompt.Chunk,
+     caches: prompt.Caches,
+@@ -267,6 +271,10 @@ pub const Model = struct {
+         prompt.idx_split_min_comp = if (idx_split_env != null) 0 else 65536;
+         m.spans = .empty;
+         m.img_buf = null;
++        m.lean_wide = o.lean_wide;
++        m.max_rows = if (o.lean_wide) prompt.max_pass_rows else chunk_rows;
++        if (o.lean_wide and !prompt.aliasRequested()) return error.BadLeanWide;
++        prompt.lean_wide = o.lean_wide;
+         m.host = std.heap.ArenaAllocator.init(gpa);
+         errdefer m.host.deinit();
+         const a = m.host.allocator();
+@@ -419,6 +427,8 @@ pub const Model = struct {
+ 
+         m.arena = try prompt.Arena.init(d, o.arena_bytes);
+         errdefer m.arena.deinit();
++        m.ch_arena = try prompt.Arena.init(d, 0);
++        errdefer m.ch_arena.deinit();
+         // world 4 (layer_main's setup): the 2D exchanges' buffers, and with rdma_devices their rings (whose infos go
+         // round over NCCL world 4)
+         errdefer if (m.rdma_rings) |*x| x.close(gpa);
+@@ -441,7 +451,13 @@ pub const Model = struct {
+         m.eng.window_rows = m.window_rows;
+         m.eng.gemm_rows = m.gemm_rows;
+         m.eng.plain_rows = o.plain_rows;
+-        m.ch = try prompt.Chunk.init(&m.eng, &m.arena, chunk_rows, m.request_cap);
++        const ch_arena: *prompt.Arena = if (o.lean_wide) &m.ch_arena else &m.arena;
++        m.ch = try prompt.Chunk.init(&m.eng, ch_arena, &m.arena, null, chunk_rows, m.request_cap);
++        errdefer prompt.Chunk.deinit(&m.ch);
++        if (o.lean_wide) {
++            m.next_rows = m.max_rows;
++            std.log.info("dsv41: lean wide pass: base chunk {d} rows, pass rows {d}, bf16 MoE tile {d}, lazy pool mask, lazy wide growth (TF_DS_LEAN_8192)", .{ chunk_rows, m.max_rows, prompt.moe_tile_rows });
++        }
+         errdefer if (m.kvs) |*x| x.k.unload(); // (registered before the load: nothing between them leaks it)
+         if (mode != .off) {
+             // TF_DS_KV_SHARD: the fetch kernels, the parts (a trash row a round row), owner-only planes
+@@ -456,7 +472,7 @@ pub const Model = struct {
+             x.deinit();
+             m.kv_span = null;
+         };
+-        if (m.kvs != null) try m.ch.useShard(&m.eng, &m.arena, prompt.prompt_fetch_rows, m.request_cap);
++        if (m.kvs != null) try m.ch.useShard(&m.eng, ch_arena, prompt.prompt_fetch_rows, m.request_cap);
+         m.blas = try cublas.Blas.open(m.stream, m.ch.blas_ws);
+         errdefer m.blas.close();
+         m.eng.blas = &m.blas;
+@@ -511,7 +527,7 @@ pub const Model = struct {
+                 try engram_io.Tables.open(gpa, io, edir);
+             std.log.info("dsv41: Engram tables: {s} ({s})", .{ edir, if (o.engram_packed) "packed per-rank shards" else "safetensors" });
+             m.epool = try engram_io.Pool.init(gpa, io, 64);
+-            m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, chunk_rows);
++            m.eh = try prompt.EngramHost.init(a, c, engram.Hasher.init(c.*, map, mult), &m.tables.?, m.epool.?, sp.rank, sp.world, m.max_rows);
+             if (o.engram_aio) {
+                 // a round's reads, 2 x 12 x its rows at most: 1,024 slots for each 16 rows of the round-row setting
+                 m.aio = try engram_aio.Aio.init(gpa, io, 1024 * ((o.round_rows + 15) / 16));
+@@ -525,7 +541,7 @@ pub const Model = struct {
+             if (engram_lead.enabled(if (std.c.getenv("TF_DS_ENGRAM_LEAD")) |v| std.mem.span(v) else null)) {
+                 if (m.paio) |ring| {
+                     m.paio2 = try engram_aio.Aio.init(gpa, io, 4096);
+-                    try m.eh.?.useLead(a, chunk_rows, .{ ring, m.paio2.? });
++                    try m.eh.?.useLead(a, m.max_rows, .{ ring, m.paio2.? });
+                     std.log.info("engram-lead: on (rank {d}): each Engram layer's prompt rows read a chunk ahead", .{o.rank});
+                 } else std.log.warn("engram-lead: off (rank {d}): it needs the Engram AIO (TF_DS_ENGRAM_AIO=1; rank 1: --aio 1)", .{o.rank});
+             }
+@@ -537,8 +553,8 @@ pub const Model = struct {
+             m.loadVisionBias(path) catch |err| if (o.vision_bias != null or err != error.FileNotFound) return err;
+         }
+ 
+-        m.host_pos = try a.alloc(i64, chunk_rows);
+-        m.ids64 = try a.alloc(i64, chunk_rows);
++        m.host_pos = try a.alloc(i64, m.max_rows);
++        m.ids64 = try a.alloc(i64, m.max_rows);
+         m.vocab = sp.world * (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n); // 2D: both pairs' vocabulary parts
+         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
+         if (mode != .off or window != pool) m.notePlan(mode, pl);
+@@ -577,7 +593,7 @@ pub const Model = struct {
+     /// (the follower lane has no --context). Ranks on different prompt rows refuse too (PromptRowsMismatch): they would
+     /// launch different kernels for one chunk and sum wrong partials.
+     fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize) !Agreed {
+-        const n: usize = 6;
++        const n: usize = 7;
+         const bad_setting: u64 = 0xff;
+         const mine = [n]u64{
+             if (want_mode) |x| @backingInt(x) else |_| bad_setting,
+@@ -586,6 +602,7 @@ pub const Model = struct {
+             o.round_rows,
+             o.window_rows,
+             o.gemm_rows,
++            @intFromBool(o.lean_wide),
+         };
+         var dev = try cuda.DeviceBuffer.alloc(m.ctx.d, (1 + o.world) * n * 8);
+         defer dev.free();
+@@ -603,6 +620,7 @@ pub const Model = struct {
+             if (r[0] == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
+             if (r[0] != all[0][0] or r[1] != all[0][1] or r[3] != all[0][3]) return error.KvShardMismatch;
+             if (r[4] != all[0][4] or r[5] != all[0][5]) return error.PromptRowsMismatch;
++            if (r[6] != all[0][6]) return error.LeanWideMismatch;
+             if (r[2] != 0 and all[0][2] != 0 and r[2] != all[0][2]) return error.KvShardMismatch;
+         }
+         const window = if (own_window) |w| w else if (all[0][2] != 0) all[0][2] else pool;
+@@ -707,8 +725,9 @@ pub const Model = struct {
+         const trash: usize = if (m.kvs) |k| k.sh.trash else 0;
+         const planes = shard.poolBytes(src, pl.pool, m.world, sharded, trash);
+         const flat = shard.poolBytes(src, pl.pool, m.world, false, 0);
++        const used_arena = m.arena.used + m.ch_arena.used;
+         std.log.info("dsv41: pool {d} positions, {s} {d} a part; a conversation may use up to {d} tokens{s}; compressed planes {d} MiB a rank ({d} MiB replicated); arena {d} MiB used", .{
+-            pl.pool, @tagName(mode), pl.part, pl.window, if (pl.shrunk) " (less than the window asked: a part holds no more)" else "", planes >> 20, flat >> 20, m.arena.used >> 20,
++            pl.pool, @tagName(mode), pl.part, pl.window, if (pl.shrunk) " (less than the window asked: a part holds no more)" else "", planes >> 20, flat >> 20, used_arena >> 20,
+         });
+     }
+ 
+@@ -751,6 +770,8 @@ pub const Model = struct {
+         if (m.rdma_rings) |*r| r.close(m.gpa);
+         m.blas.close();
+         if (m.kvs) |*x| x.k.unload();
++        prompt.Chunk.deinit(&m.ch);
++        m.ch_arena.deinit();
+         m.arena.deinit();
+         if (m.kv_span) |*x| x.deinit();
+         m.rope_buf.free();
+@@ -1381,10 +1402,33 @@ pub const Model = struct {
+         if (m.rs.live) m.rs.reset();
+     }
+ 
++    /// TF_DS_LEAN_8192: grow the prompt Chunk from the served 4,096-row allocation to the 8,192-row cap the first time
++    /// a pass actually exceeds 4,096 rows (a prompt <= 8,192 tokens keeps its 2,048-row passes and the baseline
++    /// footprint). The old Chunk arena and its lazy pool buffer are freed after the stream drains; the shard buffers
++    /// (if any) and cuBLAS's workspace are re-opened against the new allocation.
++    fn ensureWideChunk(m: *Model, n: usize) !void {
++        if (n <= m.ch.cap) return;
++        if (!m.lean_wide or n > m.max_rows) return error.BadChunk;
++        m.joinAhead();
++        m.stream.synchronize() catch {};
++        const old_spans = m.ch.spans;
++        const old_img = m.ch.img_rows;
++        const old_blas_ws = m.ch.blas_ws;
++        prompt.Chunk.deinit(&m.ch);
++        m.ch_arena.deinit();
++        m.ch_arena = try prompt.Arena.init(m.ctx.d, 0);
++        m.ch = try prompt.Chunk.init(&m.eng, &m.ch_arena, &m.arena, old_blas_ws, m.max_rows, m.request_cap);
++        m.ch.spans = old_spans;
++        m.ch.img_rows = old_img;
++        if (m.kvs != null) try m.ch.useShard(&m.eng, &m.ch_arena, prompt.prompt_fetch_rows, m.request_cap);
++        std.log.info("dsv41: lean wide chunk grown to {d} rows (base {d}, bf16 MoE tile {d}, lazy pool mask)", .{ m.ch.cap, chunk_rows, prompt.moe_tile_rows });
++    }
++
+     fn openChunk(m: *Model, seq: []const i32, args: ChunkArgs) !void {
+         const start = args.start;
+         const n = args.n;
+-        if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
++        try m.ensureWideChunk(n);
++        if (n == 0 or n > m.ch.cap or seq.len != start + n) return error.BadChunk;
+         const e = &m.eng;
+         const c = e.c;
+         const ch = &m.ch;
+@@ -1480,7 +1524,7 @@ pub const Model = struct {
+                 if (eh.lead_on and eh.prompt_aio) {
+                     // this layer's rows of the next chunk from now, a whole chunk ahead of their layer
+                     const more = m.fill_seq.len > start + n and m.fill_seq.ptr == seq.ptr;
+-                    const nn = if (more) @min(chunk_rows, m.fill_seq.len - start - n) else 0;
++                    const nn = if (more) @min(m.next_rows, m.fill_seq.len - start - n) else 0;
+                     m.lead.after(eh, c, seq, start, n, j, if (more) m.fill_seq[0 .. start + n + nn] else null, nn);
+                 } else if (j + 1 < ne) {
+                     if (!eh.ahead_ready[j + 1])
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+index 4501ce8..4df0cc0 100644
+--- a/zig/src/families/dsv41/native.zig
++++ b/zig/src/families/dsv41/native.zig
+@@ -213,6 +213,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     const master = link.parseIp(getenv("TF_TP_MASTER") orelse return error.NoMaster) catch return error.BadMaster;
+     const port = std.fmt.parseInt(u16, getenv("TF_TP_PORT") orelse "29620", 10) catch return error.BadPort;
+     const arena_gib = if (getenv("TF_DS_ARENA_GIB")) |t| std.fmt.parseInt(usize, t, 10) catch return error.BadArena else 0;
++    const lean_wide = prompt.leanWideEnabled();
++    const pass_rows = try envPassRows(lean_wide);
+     if (o.spill != null) try spillPreflight(getenvFn); // (before the staging, the weights and the pool)
+     const pair_mode = try pairMode(getenvFn); // (a bad value refused before anything loads)
+     const st = try gpa.create(State);
+@@ -256,6 +258,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         .round_ms = if (getenv("TF_DS_ROUND_MS")) |v| lanes_mod.parseMs(std.heap.page_allocator, v) catch return error.BadRoundMs else null,
+         .streams = if (getenv("TF_DS_STREAMS")) |v| std.fmt.parseInt(usize, v, 10) catch return error.BadStreams else model.max_streams_default,
+         .slice_layers = if (getenv(model.slice_env)) |v| model.parseSliceLayers(v) catch return error.BadSliceLayers else 0,
++        .lean_wide = lean_wide,
+     };
+     st.m = try model.Model.open(gpa, io, ctx, mo);
+     errdefer st.m.close();
+@@ -287,7 +290,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     st.lanes.draft_cal = if (getenv("TF_DS_T25_DRAFT_CAL")) |v| lanes_mod.parseCalWeight(v) catch return error.BadDraftCal else 0.0;
+     st.lanes.cal_log = if (getenv("TF_DS_T25_CAL_LOG")) |v| std.fmt.parseInt(u32, std.mem.trim(u8, v, " "), 10) catch return error.BadCalLog else 0;
+     st.lanes.no_copies = if (getenv("TF_DS_NO_COPIES")) |v| !std.mem.eql(u8, v, "0") else false;
+-    if (getenv("TF_DS_PASS_ROWS")) |t| st.lanes.pass_rows = try passRows(t);
++    st.lanes.pass_rows = pass_rows;
+     if (getenv("TF_DS_PASS_FROM")) |t| st.lanes.pass_from = std.fmt.parseInt(usize, t, 10) catch return error.BadPassRows;
+     // a vision checkpoint's tower on this rank, from the kit's vision/ (torch's attention cubin, the routing bias)
+     st.vision = null;
+@@ -672,7 +675,9 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.BadPromptGemmRows => rows_mod.gemm_hint,
+         error.PromptRowsMismatch => "TF_DS_PROMPT_WINDOW_ROWS / TF_DS_PROMPT_GEMM_ROWS: the ranks run different prompt paths; set them alike on every rank (tf-dsv41-lanes reads them too)",
+         error.BadRoundRows => "TF_DS_ROUND_ROWS: a round's rows at most, 16 .. 48",
+-        error.BadPassRows => "TF_DS_PASS_ROWS: a multiple of 2,048 from 2,048 to the build's pass rows; TF_DS_PASS_FROM: a position",
++        error.BadPassRows => "TF_DS_PASS_ROWS: a multiple of 2,048 from 2,048 to the build's pass rows (8,192 only with TF_DS_LEAN_8192=1); TF_DS_PASS_FROM: a position",
++        error.BadLeanWide => "TF_DS_LEAN_8192=1: the lean 8,192-row prompt pass needs TF_DS_PROMPT_ALIAS=1 (TP2 only)",
++        error.LeanWideMismatch => "TF_DS_LEAN_8192: the ranks differ; set it alike on every rank (tf-dsv41-lanes reads it too)",
+         error.BadGraphCap => "TF_DS_GRAPH_CAP: the captured CUDA graphs kept at most, a count (0: all)",
+         error.BadPlainRows => "TF_DS_PLAIN_ROWS: the rows a mixed pack's plain linear runs over, 0 (the round's own) or a count up to TF_DS_ROUND_ROWS",
+         error.BadStreams => "TF_DS_STREAMS: the pool's streams, 1 .. 16",
+@@ -975,17 +980,37 @@ test "a follower killed mid-round: the link watch stops the collectives and the
+     try std.testing.expectEqual(api.LaneHost.pair_exit_code, stuck.code.load(.acquire));
+ }
+ 
+-/// TF_DS_PASS_ROWS: a multiple of the resume grid, at most the build's pass rows.
+-fn passRows(t: []const u8) !usize {
++/// TF_DS_PASS_ROWS: a multiple of the resume grid, at most the build's pass rows (4,096 without TF_DS_LEAN_8192).
++pub fn passRows(t: []const u8) !usize {
+     const n = std.fmt.parseInt(usize, t, 10) catch return error.BadPassRows;
+     if (n == 0 or n % model.resume_rows != 0 or n > model.chunk_rows) return error.BadPassRows;
+     return n;
+ }
+ 
++/// TF_DS_PASS_ROWS under TF_DS_LEAN_8192: a multiple of the resume grid up to max_pass_rows (8,192).
++pub fn passRowsLean(t: []const u8) !usize {
++    const n = std.fmt.parseInt(usize, t, 10) catch return error.BadPassRows;
++    if (n == 0 or n % model.resume_rows != 0 or n > prompt.max_pass_rows) return error.BadPassRows;
++    return n;
++}
++
++/// The pass rows from the environment: TF_DS_LEAN_8192=1 raises the cap to 8,192 and defaults the pass to 8,192;
++/// otherwise TF_DS_PASS_ROWS stays at the served 4,096 cap (8,192 refused without the lean switch).
++pub fn envPassRows(lean_wide: bool) !usize {
++    if (std.c.getenv("TF_DS_PASS_ROWS")) |t| {
++        return if (lean_wide) try passRowsLean(std.mem.span(t)) else try passRows(std.mem.span(t));
++    }
++    return if (lean_wide) prompt.max_pass_rows else model.chunk_rows;
++}
++
+ test "passRows takes multiples of the resume grid up to the pass rows" {
+     try std.testing.expectEqual(@as(usize, model.resume_rows), try passRows("2048"));
+     try std.testing.expectEqual(@as(usize, model.chunk_rows), try passRows("4096"));
+     try std.testing.expectError(error.BadPassRows, passRows("0"));
+     try std.testing.expectError(error.BadPassRows, passRows("3000"));
+     try std.testing.expectError(error.BadPassRows, passRows("8192"));
++    try std.testing.expectEqual(@as(usize, 2048), try passRowsLean("2048"));
++    try std.testing.expectEqual(@as(usize, 8192), try passRowsLean("8192"));
++    try std.testing.expectError(error.BadPassRows, passRowsLean("10240"));
++    try std.testing.expectError(error.BadPassRows, passRowsLean("3000"));
+ }
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index 5954044..4efaf71 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -60,6 +60,42 @@ const pruned_rows: usize = 512;
+ pub const pass_gemm_rows = 2048;
+ /// The longest prompt pass the host-side row tables (vis, the compressor groups) hold.
+ pub const max_pass_rows = 8192;
++/// TF_DS_LEAN_8192's bf16 MoE scratch tile: the bf16 fallback (and the first calls' self-check) runs in tiles of at
++/// most these rows, so the large bf16 Scratch (xg/xu/xd/z) never grows with the wide pass cap (the FP8 MoE still
++/// runs over the whole pass rows). 4,096 is the served pass size.
++pub const moe_tile_rows = 4096;
++
++/// TF_DS_LEAN_8192=1 (opt-in, default off): a lean 8,192-row prompt pass. The chunk buffers start at the served 4,096
++/// rows and grow to 8,192 only when a pass actually exceeds 4,096 (a prompt <= 8,192 tokens keeps its 2,048-row
++/// passes and the baseline footprint); the bf16 MoE scratch stays at `moe_tile_rows`; the candidate-pool mask is
++/// allocated lazily and sized by the chunk's actual compressed key count instead of the full-context worst case.
++pub var lean_wide = false;
++
++pub fn leanWideFlag(v: ?[]const u8) bool {
++    return std.mem.eql(u8, v orelse return false, "1");
++}
++
++pub fn leanWideEnabled() bool {
++    const v = std.c.getenv("TF_DS_LEAN_8192") orelse return false;
++    return leanWideFlag(std.mem.span(v));
++}
++
++/// The bf16 MoE scratch's row cap for a chunk cap: the served 4,096-row tile at either 4,096 or 8,192 rows.
++pub fn moeScratchRows(cap: usize) usize {
++    return @min(cap, moe_tile_rows);
++}
++
++/// The candidate pool's block count for a chunk whose compressed keys reach `n_comp_end`.
++pub fn poolBlocksFor(n_comp_end: usize, candidate_block: usize) usize {
++    return (n_comp_end + candidate_block - 1) / candidate_block;
++}
++
++/// The pool mask's row stride when growing from `have` blocks to hold at least `need` (doubling the current stride
++/// avoids repeated reallocations as a long prompt grows chunk by chunk; 0 allocates exactly `need`).
++pub fn poolAllocBlocks(need: usize, have: usize) usize {
++    if (need <= have) return have;
++    return @max(need, if (have == 0) need else have * 2);
++}
+ 
+ /// model.py's RING_EXTRA: window ring slots beyond the window (a verify window never clobbers a key it reads).
+ pub const ring_extra = 16;
+@@ -321,6 +357,10 @@ pub const Chunk = struct {
+     counters: [640]Counter = undefined,
+     n_counters: usize = 0,
+     ktop: u64 = 0, // int64 [cap, index_topk]: torch's top-k values for _topk_finish
++    // TF_DS_LEAN_8192: the candidate-pool mask owned by a separate growable buffer (null: allocated from the arena at
++    // Chunk.init as served); moe_rows is the FP8 MoE's row cap (cap), while xs.rows is the bf16 scratch's tile cap.
++    pool_buf: ?cuda.DeviceBuffer = null,
++    moe_rows: usize = 0,
+     // the DSpark taps and the head
+     taps: u64 = 0, // bf16 [taps, cap, D]: each tap layer's mean of the streams (Model.forward's taps)
+     head_x: u64 = 0, // bf16 [1, D]: collapse_norm of the last row
+@@ -342,7 +382,7 @@ pub const Chunk = struct {
+ 
+     /// Every buffer for `cap` rows from `a`, the compressed layers' for chunks ending by position `tokens`; the scratch
+     /// the served build zeros (or fills with -1) is set the same.
+-    pub fn init(e: *const Engine, a: *Arena, cap: usize, tokens: usize) !Chunk {
++    pub fn init(e: *const Engine, a: *Arena, stable: *Arena, blas_ws_override: ?u64, cap: usize, tokens: usize) !Chunk {
+         const c = e.c;
+         const d = c.hidden;
+         const hc = c.hc;
+@@ -389,6 +429,8 @@ pub const Chunk = struct {
+         ch.sf_cum_rows = 0;
+         ch.sf_sums = 0;
+         ch.cap = cap;
++        ch.moe_rows = cap;
++        ch.pool_buf = null;
+         ch.n = 0;
+         ch.start = 0;
+         ch.pending = false;
+@@ -461,13 +503,25 @@ pub const Chunk = struct {
+             ch.cidx = try a.take(cap * c.index_topk * 8);
+             ch.ktop = try a.take(cap * c.index_topk * 8);
+             ch.cidxp = try a.take(cap * (c.index_topk + 16) * 8);
+-            // the pool: only past candidate_blocks blocks, so a row block holds at most key_elems / 2048 rows there
++            // the pool: only past candidate_blocks blocks, so a row block holds at most key_elems / 2048 rows there.
++            // TF_DS_LEAN_8192: the mask is not allocated here; ensurePool allocates a separate growable buffer sized by
++            // the chunk's actual compressed extent (nbk), not the full-context max_comp worst case.
+             const cb = c.candidate_block;
+-            ch.pool_ms = (ch.max_comp + cb - 1) / cb;
+-            if (ch.pool_ms > c.candidate_blocks) {
+-                try rg.take(a, 1, &ch.pool, cap * ch.pool_ms);
+-                ch.bmax = try a.take(@max(16 * ch.pool_ms, key_elems / cb + cap) * 4);
+-                try rg.take(a, 2, &ch.pidx, cap * c.candidate_blocks * 8);
++            const pool_ms_max = poolBlocksFor(ch.max_comp, cb);
++            if (lean_wide) {
++                ch.pool = 0;
++                ch.pool_ms = 0;
++                if (pool_ms_max > c.candidate_blocks) {
++                    ch.bmax = try a.take(@max(16 * pool_ms_max, key_elems / cb + cap) * 4);
++                    try rg.take(a, 2, &ch.pidx, cap * c.candidate_blocks * 8);
++                }
++            } else {
++                ch.pool_ms = pool_ms_max;
++                if (ch.pool_ms > c.candidate_blocks) {
++                    try rg.take(a, 1, &ch.pool, cap * ch.pool_ms);
++                    ch.bmax = try a.take(@max(16 * ch.pool_ms, key_elems / cb + cap) * 4);
++                    try rg.take(a, 2, &ch.pidx, cap * c.candidate_blocks * 8);
++                }
+             }
+             ch.every = try a.take(cap * 8);
+             {
+@@ -491,8 +545,9 @@ pub const Chunk = struct {
+             try rg.take(a, 2, &ch.kv, cap * en * 2);
+             break;
+         }
+-        const sz = exl3_experts.Scratch.sizes(cap, sl, ex.dims, ex.width, ex.count);
+-        ch.xs.rows = cap;
++        const xs_rows = moeScratchRows(cap);
++        const sz = exl3_experts.Scratch.sizes(xs_rows, sl, ex.dims, ex.width, ex.count);
++        ch.xs.rows = xs_rows;
+         ch.xs.slots = sl;
+         const shared = [_]?u8{ 2, 3, 2, 0, null, null, null, null, null, null, null }; // xg, xu, xd, z: the regions'
+         inline for (.{ "xg", "xu", "xd", "z", "no_y", "ids", "count", "counts", "members", "work_gu", "work_d" }, 0..) |f, j| {
+@@ -535,7 +590,9 @@ pub const Chunk = struct {
+             ch.ws.xq = try a.take(cap * max_xk);
+             ch.ws.sa = try a.take(cap * 4);
+         }
+-        ch.blas_ws = try a.take(cublas.Blas.workspace_bytes);
++        // cuBLAS's workspace stays in the model's stable arena even when TF_DS_LEAN_8192 grows the Chunk's own arena:
++        // cuBLAS, the vision tower and the rounds keep that pointer across a wide-chunk reallocation.
++        ch.blas_ws = blas_ws_override orelse try stable.take(cublas.Blas.workspace_bytes);
+         // a plain (mixed pack) linear's fp32 output: its bf16 result, then ops.toF32
+         ch.plain_tmp = try a.take(@max(cap * max_plain_n * 2, 1));
+         if (max_engram_k > 0) {
+@@ -587,6 +644,36 @@ pub const Chunk = struct {
+         return ch;
+     }
+ 
++    /// TF_DS_LEAN_8192: the candidate-pool mask (u8 [cap, pool_ms]) owned by a separate buffer, grown on demand to
++    /// the chunk's actual block count (`need`, from the compressed key extent) with `poolAllocBlocks`; the old buffer
++    /// is freed after the stream drains (rare: only when a later chunk's extent needs a wider stride).
++    pub fn ensurePool(e: *const Engine, ch: *Chunk, need: usize) !void {
++        if (ch.pool != 0 and need <= ch.pool_ms) return;
++        const want = poolAllocBlocks(need, ch.pool_ms);
++        const bytes = ch.cap * want;
++        if (ch.pool_buf) |*b| {
++            e.s.synchronize() catch {};
++            b.free();
++            ch.pool_buf = null;
++            ch.pool = 0;
++            ch.pool_ms = 0;
++        }
++        var b = try cuda.DeviceBuffer.alloc(e.d, bytes);
++        errdefer b.free();
++        ch.pool_buf = b;
++        ch.pool = b.ptr;
++        ch.pool_ms = want;
++    }
++
++    pub fn deinit(ch: *Chunk) void {
++        if (ch.pool_buf) |*b| {
++            b.free();
++            ch.pool_buf = null;
++        }
++        ch.pool = 0;
++        ch.pool_ms = 0;
++    }
++
+     /// TF_DS_KV_SHARD: the prompt fetch's buffers, allocated once at open: the fetched rows bounded by `fetch_rows`
+     /// (64K rows, 18 MiB: a chunk's visible rows up to 64K compressed rows, or its union, or a block's at this
+     /// checkpoint's 512 picks a row 128 rows a block), the renumbered picks, and the union's marks for chunks ending by
+@@ -1073,6 +1160,12 @@ pub var idx_split_min_comp: usize = 65536;
+ /// served, so no reply moves. A rank's own memory: the ranks need not agree. TP2 only (the four-node split: not ported).
+ pub var alias = false;
+ 
++/// TF_DS_PROMPT_ALIAS=1 as the environment says (before aliasEnv runs in Chunk.init; Model.open's lean-8192 guard).
++pub fn aliasRequested() bool {
++    const v = std.c.getenv("TF_DS_PROMPT_ALIAS") orelse return false;
++    return std.mem.eql(u8, std.mem.span(v), "1");
++}
++
+ pub fn aliasEnv() void {
+     const v = std.c.getenv("TF_DS_PROMPT_ALIAS") orelse return;
+     alias = std.mem.eql(u8, std.mem.span(v), "1");
+@@ -1472,7 +1565,9 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
+     const cb = c.candidate_block;
+     const nbk = (n_comp_end + cb - 1) / cb;
+     const pooled = !keyed and nbk > c.candidate_blocks;
+-    if (pooled and (ch.pool == 0 or nbk > ch.pool_ms)) return error.ChunkTooLong;
++    if (pooled) {
++        if (lean_wide) try Chunk.ensurePool(e, ch, nbk) else if (ch.pool == 0 or nbk > ch.pool_ms) return error.ChunkTooLong;
++    }
+     const pk = @min(c.candidate_blocks, nbk);
+     // TP2 (idx_split): the prompt_keys layers' row blocks split between the ranks. When the chunk starts early
+     // enough for the causal vis scan to vary across its rows (n * 8 >= start), the blocks go into strided balanced
+@@ -1635,7 +1730,7 @@ pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
+     if (e.two) |t| return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
+     // routed(): a chunk of fewer than EXACT_ROWS rows (Engine.window_rows) takes the decode window's fused path and scratch
+     if (prompt_rows.moeInWindow(n, e.window_rows)) return exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit, null);
+-    try exl3_experts.prompt(e.ex, e.s, lay.experts, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
++    try exl3_experts.promptRows(e.ex, e.s, lay.experts, ch.xs, ch.moe_rows, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
+ }
+ 
+ /// The VL routing (Gate.forward's bias = where(image_mask, bias_vl, bias)) as the served build runs it (recording v0's
+@@ -1999,7 +2094,8 @@ fn lap(e: *const Engine, eh: *const EngramHost, t: *u64) u64 {
+ /// ring is full), then waited for in order.
+ pub fn aioGather(aio: *engram_aio.Aio, t: engram_io.Table, ids: []const i64, out_w: []u8, out_s: []u8) !void {
+     const per = @max(aio.slots / 4, 1);
+-    var batch: [64]u64 = undefined;
++    // an 8,192-row chunk's rows per layer are up to 8,192 * hash columns (12 a rank): 96 batches of 1,024 rows
++    var batch: [128]u64 = undefined;
+     var nb: usize = 0;
+     var at: usize = 0;
+     errdefer for (batch[0..nb]) |id| aio.wait(id) catch {};
+@@ -2114,6 +2210,24 @@ test "hd ** -0.5 as the served build passes it" {
+     try std.testing.expectEqual(@as(u32, 0x3d3504f3), @as(u32, @bitCast(scale(512))));
+ }
+ 
++test "TF_DS_LEAN_8192: flag, MoE scratch tile and lazy pool mask geometry" {
++    try std.testing.expect(leanWideFlag("1"));
++    for ([_]?[]const u8{ null, "", "0", "2", "on", "true", " 1", "1 " }) |v| try std.testing.expect(!leanWideFlag(v));
++    try std.testing.expectEqual(@as(usize, 4096), moeScratchRows(4096));
++    try std.testing.expectEqual(@as(usize, 4096), moeScratchRows(8192));
++    try std.testing.expectEqual(@as(usize, 2048), moeScratchRows(2048));
++    try std.testing.expectEqual(@as(usize, 125), poolBlocksFor(1000, 8));
++    try std.testing.expectEqual(@as(usize, 124), poolBlocksFor(992, 8));
++    try std.testing.expectEqual(@as(usize, 125), poolBlocksFor(993, 8));
++    try std.testing.expectEqual(@as(usize, 125), poolAllocBlocks(125, 0));
++    try std.testing.expectEqual(@as(usize, 250), poolAllocBlocks(130, 125));
++    try std.testing.expectEqual(@as(usize, 250), poolAllocBlocks(100, 250));
++    try std.testing.expectEqual(@as(usize, 4096), poolAllocBlocks(4096, 0));
++    // at a 256K compressed extent the lazy mask is 256 MiB at 8,192 rows, not the 1 GiB full-context worst case
++    try std.testing.expectEqual(@as(usize, 32768), poolBlocksFor(262144, 8));
++    try std.testing.expectEqual(@as(usize, 8192 * 32768), 8192 * poolBlocksFor(262144, 8));
++}
++
+ /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
+ fn notPorted(src: std.builtin.SourceLocation) error{NotPortedYet} {
+     std.debug.print("{{\"not_ported\": \"{s}:{d}\"}}\n", .{ src.file, src.line });
