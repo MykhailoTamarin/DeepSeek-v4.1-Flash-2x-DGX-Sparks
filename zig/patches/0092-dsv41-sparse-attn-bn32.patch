@@ -1,0 +1,1055 @@
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index 3a6789b..0537289 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -36,6 +36,7 @@ const kernels = [_]Kernel{
+     .{ .name = "moe_prefill_fp8", .flags = &.{"-O3"} }, // ours: the FP8 E4M3 routed-MoE prefill (TF_DS_MOE_PREFILL_FP8)
+     .{ .name = "dense_fp8", .flags = &.{"-O3"} }, // ours: the FP8 E4M3 dense MLA projections (TF_DS_LINEAR_FP8)
+     .{ .name = "engram_fp8", .flags = &.{"-O3"} }, // ours: FP8 Engram wkv (0088 / #263)
++    .{ .name = "dsv41_sparse_attn_native", .flags = &.{"-O3"} }, // ours: native BN=32 FP4 sparse attention (TF_DS_SPARSE_ATTN_NATIVE=1)
+     .{ .name = "dsv41_port", .flags = torch_ops, .opt_in = true }, // ours: the GLM port's spill block staging (port_kernels.zig; fetch/select/union are dsv41_shard)
+ };
+ 
+diff --git a/zig/kernels/cuda/dsv41_sparse_attn_native.cu b/zig/kernels/cuda/dsv41_sparse_attn_native.cu
+new file mode 100644
+index 0000000..80b7c29
+--- /dev/null
++++ b/zig/kernels/cuda/dsv41_sparse_attn_native.cu
+@@ -0,0 +1,368 @@
++// dsv41_sparse_attn_native: native BN=32 FP4 sparse attention for DeepSeek-V4.1 prompt chunks (register-resident
++// Q and output accumulators, shared-staged keys, on-the-fly FP4/E4M3 decode into bf16 MMA fragments).
++//
++// Design lineage: janght-cuda's FP4 sparse attention (MIT). This implementation is written for TensorFold's
++// DeepSeek-V4.1 engine from the settled FP4 layout oracle (half-split nibbles: byte j low = element j, high =
++// element j+256; block-16 E4M3 scales, first 16 low half / last 16 high half; E2M1 ties-to-even) and mirrors the
++// AOT Triton `_sparse_attn_part` prompt variant (FINAL=1, RING=0, PACKED=1, HAS_COMP=1, HAS_BASE=0, SPLITS=1,
++// H=32, HB=16, HD=512, WIN=128, BN=32, top-512 picks).
++//
++// One CTA is one row x 16 heads (grid (rows, 2, 1)); 8 warps = 256 threads, 2 CTAs/SM (<= 49.5 KiB dynamic shared
++// memory, <= 128 registers via __launch_bounds__(256, 2)). Each warp owns 64 of the 512 head dimensions for both
++// the score partial (q.k over its dims) and the output slice (O[:, dims] = P @ K[:, dims]). Q fragments stay in
++// registers. Each key block is staged cooperatively in shared memory as bf16 [32][512]: window keys are copied
++// from WSRC, FP4 comp keys are decoded once per block from the half-split nibbles + E4M3 scales (the same decode
++// Triton's `_comp_keys` does). Score partials reduce deterministically in warp order; softmax is fp32 with P
++// rounded to bf16 as Triton's p16; output accumulation uses bf16 MMA m16n8k16 with fp32 accumulators. Invalid
++// keys are zeroed and masked to -inf in softmax.
++//
++// Not handled here (the caller keeps the AOT `_sparse_attn_part` path): decode split/merge (SPLITS>1), ring
++// windows, bf16 comp keys, no comp keys, per-row bases, H != 32, HD != 512, WIN != 128, n_idx > 512.
++
++#include <cuda_bf16.h>
++#include <cuda_runtime.h>
++#include <math.h>
++#include <stddef.h>
++#include <stdint.h>
++
++namespace dsv41_sparse_attn_native {
++
++constexpr int kThreads = 256;
++constexpr int kWarps = 8;
++constexpr int kHB = 16;
++constexpr int kH = 32;
++constexpr int kHD = 512;
++constexpr int kHalf = kHD / 2;
++constexpr int kWin = 128;
++constexpr int kBN = 32;
++constexpr int kWB = kWin / kBN;
++
++struct alignas(16) Shared {
++    __nv_bfloat16 keys[kBN * kHD]; // 32768 B: 32 staged keys (window bf16 or decoded FP4)
++    float part[kWarps * kHB * kBN]; // 8*16*32 floats = 16384 B; reused after reduction for scores and P
++    float m[kHB];
++    float l[kHB];
++    float alpha[kHB];
++    int32_t key_idx[kBN];
++    uint8_t key_ok[kBN];
++};
++
++static_assert(sizeof(Shared) <= 50176, "shared memory must keep 2 CTAs/SM on sm_121");
++static_assert(sizeof(Shared) == 49504, "smem_bytes in sparse_attn_native.zig must match");
++
++__device__ __forceinline__ float e2m1_to_float(uint8_t code) {
++    const uint32_t m = code & 7u;
++    uint32_t bits;
++    if (m >= 2u) {
++        bits = (((m >> 1) + 126u) << 23) | ((m & 1u) << 22);
++    } else if (m == 1u) {
++        bits = 0x3F000000u; // 0.5
++    } else {
++        bits = 0u;
++    }
++    bits |= ((uint32_t)(code & 8u) << 28);
++    return __uint_as_float(bits);
++}
++
++__device__ __forceinline__ float e4m3_to_float(uint8_t b) {
++    const uint32_t sign = (uint32_t)(b & 0x80u) << 24;
++    const uint32_t exp = (b >> 3) & 0x0Fu;
++    const uint32_t mant = b & 0x07u;
++    if (exp == 0u) {
++        const float v = (float)mant * 0.001953125f; // 2^-9
++        return (b & 0x80u) ? -v : v;
++    }
++    if (exp == 15u && mant == 7u) return __uint_as_float(sign | 0x7FC00000u); // NaN (E4M3FN)
++    const uint32_t bits = sign | ((exp + 120u) << 23) | (mant << 20);
++    return __uint_as_float(bits);
++}
++
++__device__ __forceinline__ uint32_t pack_bf16_pair(float lo, float hi) {
++    const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
++    return *reinterpret_cast<const uint32_t*>(&v);
++}
++
++__device__ __forceinline__ uint16_t bf16_bits(__nv_bfloat16 v) {
++    return *reinterpret_cast<const uint16_t*>(&v);
++}
++
++__device__ __forceinline__ uint16_t key_value_bits(const __nv_bfloat16* keys, int key, int dim) {
++    return *reinterpret_cast<const uint16_t*>(&keys[key * kHD + dim]);
++}
++
++__device__ __forceinline__ void mma_m16n8k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
++    asm(
++        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
++        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
++        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
++        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++}
++
++} // namespace dsv41_sparse_attn_native
++
++extern "C" __global__ void __launch_bounds__(dsv41_sparse_attn_native::kThreads, 2)
++tf_dsv41_sparse_attn_native(
++    const __nv_bfloat16* __restrict__ Q,
++    const __nv_bfloat16* __restrict__ WSRC,
++    const int64_t* __restrict__ WLO,
++    const uint8_t* __restrict__ COMP,
++    const uint8_t* __restrict__ CSC,
++    const int64_t* __restrict__ IDX,
++    const int64_t* __restrict__ POS,
++    const float* __restrict__ SINK,
++    __nv_bfloat16* __restrict__ OUT,
++    float scale,
++    int n_idx)
++{
++    using namespace dsv41_sparse_attn_native;
++
++    extern __shared__ __align__(16) char smem_raw[];
++    Shared& sh = *reinterpret_cast<Shared*>(smem_raw);
++
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const int g = lane >> 2; // groupID 0..7
++    const int t = lane & 3;  // threadID in group 0..3
++    const int row = blockIdx.x;
++    const int hb = blockIdx.y * kHB;
++    const int dim_base = warp * (kHD / kWarps); // 64 dims per warp
++    const int64_t pos = POS[row];
++    const int64_t wlo = WLO[0];
++    if (n_idx <= 0) return;
++    const int nblk = kWB + ((n_idx + kBN - 1) / kBN);
++
++    // Q A-fragments (m16n8k16): each warp owns 64 dims of the 16 heads.
++    uint32_t qa[4][4];
++#pragma unroll
++    for (int c = 0; c < 4; ++c) {
++        const int d = dim_base + c * 16 + 2 * t;
++        const size_t r0 = ((size_t)row * kH + (size_t)(hb + g)) * kHD + (size_t)d;
++        const size_t r1 = ((size_t)row * kH + (size_t)(hb + g + 8)) * kHD + (size_t)d;
++        qa[c][0] = *reinterpret_cast<const uint32_t*>(Q + r0);
++        qa[c][1] = *reinterpret_cast<const uint32_t*>(Q + r1);
++        qa[c][2] = *reinterpret_cast<const uint32_t*>(Q + r0 + 8);
++        qa[c][3] = *reinterpret_cast<const uint32_t*>(Q + r1 + 8);
++    }
++
++    if (tid < kHB) {
++        sh.m[tid] = -1e30f;
++        sh.l[tid] = 0.0f;
++        sh.alpha[tid] = 1.0f;
++    }
++    __syncthreads();
++
++    float o[8][4];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++        o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
++    }
++
++    for (int b = 0; b < nblk; ++b) {
++        // ---- metadata for this block's 32 keys
++        if (tid < kBN) {
++            int32_t idx = -1;
++            uint8_t ok = 0;
++            if (b < kWB) {
++                const int64_t wp = pos - (int64_t)(kWin - 1) + (int64_t)b * kBN + tid;
++                const int64_t slot = wp - wlo;
++                if (wp >= 0 && slot >= 0) {
++                    idx = (int32_t)slot;
++                    ok = 1;
++                }
++            } else {
++                const int tt = (b - kWB) * kBN + tid;
++                if (tt < n_idx) {
++                    const int64_t ii = IDX[(size_t)row * (size_t)n_idx + (size_t)tt];
++                    if (ii >= 0) {
++                        idx = (int32_t)ii;
++                        ok = 1;
++                    }
++                }
++            }
++            sh.key_idx[tid] = idx;
++            sh.key_ok[tid] = ok;
++        }
++        __syncthreads();
++
++        // ---- stage this block's 32 keys as bf16 [32][512] in shared memory
++        if (b < kWB) {
++            // 32 keys x 512 bf16 = 2048 uint4 chunks; 256 threads, 8 chunks each.
++            for (int q = tid; q < kBN * (kHD / 8); q += kThreads) {
++                const int key = q / (kHD / 8);
++                const int c = q - key * (kHD / 8);
++                uint4 v = make_uint4(0, 0, 0, 0);
++                if (sh.key_ok[key]) {
++                    const int slot = sh.key_idx[key];
++                    v = *reinterpret_cast<const uint4*>(WSRC + (size_t)slot * kHD + c * 8);
++                }
++                *reinterpret_cast<uint4*>(&sh.keys[key * kHD + c * 8]) = v;
++            }
++        } else {
++            // FP4 comp keys: decode once per block into bf16 [32][512]. Each chunk is 8 contiguous elements
++            // (one half-split code byte per element, one E4M3 scale per 16-element block).
++            for (int q = tid; q < kBN * (kHD / 8); q += kThreads) {
++                const int key = q / (kHD / 8);
++                const int c = q - key * (kHD / 8);
++                uint4 v = make_uint4(0, 0, 0, 0);
++                if (sh.key_ok[key]) {
++                    const int r = sh.key_idx[key];
++                    const bool high = c >= 32;
++                    const int jbase = (high ? (c - 32) : c) * 8; // byte index within the 256-byte code row
++                    const int sblk = (high ? 16 : 0) + ((high ? (c - 32) : c) >> 1);
++                    const float sv = e4m3_to_float(CSC[(size_t)r * 32 + sblk]);
++                    const uint2 raw = *reinterpret_cast<const uint2*>(COMP + (size_t)r * kHalf + jbase);
++                    const uint8_t* cb = reinterpret_cast<const uint8_t*>(&raw);
++                    const uint32_t p0 = pack_bf16_pair(e2m1_to_float(high ? (cb[0] >> 4) : (cb[0] & 15u)) * sv,
++                                                       e2m1_to_float(high ? (cb[1] >> 4) : (cb[1] & 15u)) * sv);
++                    const uint32_t p1 = pack_bf16_pair(e2m1_to_float(high ? (cb[2] >> 4) : (cb[2] & 15u)) * sv,
++                                                       e2m1_to_float(high ? (cb[3] >> 4) : (cb[3] & 15u)) * sv);
++                    const uint32_t p2 = pack_bf16_pair(e2m1_to_float(high ? (cb[4] >> 4) : (cb[4] & 15u)) * sv,
++                                                       e2m1_to_float(high ? (cb[5] >> 4) : (cb[5] & 15u)) * sv);
++                    const uint32_t p3 = pack_bf16_pair(e2m1_to_float(high ? (cb[6] >> 4) : (cb[6] & 15u)) * sv,
++                                                       e2m1_to_float(high ? (cb[7] >> 4) : (cb[7] & 15u)) * sv);
++                    v = make_uint4(p0, p1, p2, p3);
++                }
++                *reinterpret_cast<uint4*>(&sh.keys[key * kHD + c * 8]) = v;
++            }
++        }
++        __syncthreads();
++
++        // ---- score partial: each warp's 64 dims of Q @ K^T for 16 heads x 32 keys
++        float s[4][4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
++        }
++#pragma unroll
++        for (int c = 0; c < 4; ++c) {
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const int key = j * 8 + g;
++                uint32_t b0 = 0, b1 = 0;
++                if (sh.key_ok[key]) {
++                    const __nv_bfloat16* krow = sh.keys + key * kHD + dim_base + c * 16;
++                    b0 = *reinterpret_cast<const uint32_t*>(krow + 2 * t);
++                    b1 = *reinterpret_cast<const uint32_t*>(krow + 2 * t + 8);
++                }
++                mma_m16n8k16(s[j], qa[c], b0, b1);
++            }
++        }
++
++        // Store partials: part[warp][head][key].
++        float* wp = sh.part + warp * (kHB * kBN);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const int k0 = j * 8 + 2 * t;
++            const int k1 = k0 + 1;
++            wp[g * kBN + k0] = s[j][0];
++            wp[g * kBN + k1] = s[j][1];
++            wp[(g + 8) * kBN + k0] = s[j][2];
++            wp[(g + 8) * kBN + k1] = s[j][3];
++        }
++        __syncthreads();
++
++        // Deterministic sum over warps 0..7, then final scores in part[0..511].
++        float sum0 = 0.0f, sum1 = 0.0f;
++        const int e0 = tid;
++        const int e1 = tid + 256;
++#pragma unroll
++        for (int w = 0; w < kWarps; ++w) {
++            sum0 += sh.part[w * (kHB * kBN) + e0];
++            sum1 += sh.part[w * (kHB * kBN) + e1];
++        }
++        __syncthreads();
++        sh.part[e0] = sum0;
++        sh.part[e1] = sum1;
++        __syncthreads();
++
++        // FP32 online softmax per head; P rounded to bf16 at part[512] (1024 B), alpha/m/l updated.
++        if (tid < kHB) {
++            const int h = tid;
++            const float m_old = sh.m[h];
++            float block_max = -INFINITY;
++#pragma unroll
++            for (int k = 0; k < kBN; ++k) {
++                if (sh.key_ok[k]) {
++                    const float v = sh.part[h * kBN + k] * scale;
++                    block_max = fmaxf(block_max, v);
++                }
++            }
++            const float m_new = fmaxf(m_old, block_max);
++            const float a = expf(m_old - m_new);
++            float sum = 0.0f;
++            __nv_bfloat16* p16 = reinterpret_cast<__nv_bfloat16*>(&sh.part[512]);
++#pragma unroll
++            for (int k = 0; k < kBN; ++k) {
++                float pv = 0.0f;
++                if (sh.key_ok[k]) {
++                    const float v = sh.part[h * kBN + k] * scale;
++                    pv = expf(v - m_new);
++                }
++                sum += pv;
++                p16[h * kBN + k] = __float2bfloat16_rn(pv);
++            }
++            sh.l[h] = sh.l[h] * a + sum;
++            sh.m[h] = m_new;
++            sh.alpha[h] = a;
++        }
++        __syncthreads();
++
++        // ---- output: O[16 heads, 64 dims/warp] = O * alpha + P[16,32] @ K[32,64]
++        const __nv_bfloat16* p16 = reinterpret_cast<const __nv_bfloat16*>(&sh.part[512]);
++        uint32_t pa0[4], pa1[4];
++        pa0[0] = *reinterpret_cast<const uint32_t*>(p16 + g * kBN + 2 * t);
++        pa0[1] = *reinterpret_cast<const uint32_t*>(p16 + (g + 8) * kBN + 2 * t);
++        pa0[2] = *reinterpret_cast<const uint32_t*>(p16 + g * kBN + 2 * t + 8);
++        pa0[3] = *reinterpret_cast<const uint32_t*>(p16 + (g + 8) * kBN + 2 * t + 8);
++        pa1[0] = *reinterpret_cast<const uint32_t*>(p16 + g * kBN + 16 + 2 * t);
++        pa1[1] = *reinterpret_cast<const uint32_t*>(p16 + (g + 8) * kBN + 16 + 2 * t);
++        pa1[2] = *reinterpret_cast<const uint32_t*>(p16 + g * kBN + 24 + 2 * t);
++        pa1[3] = *reinterpret_cast<const uint32_t*>(p16 + (g + 8) * kBN + 24 + 2 * t);
++        const float a0 = sh.alpha[g];
++        const float a1 = sh.alpha[g + 8];
++
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            const int d_local = j * 8 + g; // B fragment's n index (output dim)
++            const int kdim = dim_base + d_local;
++            const uint16_t v0 = sh.key_ok[2 * t] ? key_value_bits(sh.keys, 2 * t, kdim) : 0;
++            const uint16_t v1 = sh.key_ok[2 * t + 1] ? key_value_bits(sh.keys, 2 * t + 1, kdim) : 0;
++            const uint16_t v2 = sh.key_ok[2 * t + 8] ? key_value_bits(sh.keys, 2 * t + 8, kdim) : 0;
++            const uint16_t v3 = sh.key_ok[2 * t + 9] ? key_value_bits(sh.keys, 2 * t + 9, kdim) : 0;
++            const uint16_t v4 = sh.key_ok[16 + 2 * t] ? key_value_bits(sh.keys, 16 + 2 * t, kdim) : 0;
++            const uint16_t v5 = sh.key_ok[16 + 2 * t + 1] ? key_value_bits(sh.keys, 16 + 2 * t + 1, kdim) : 0;
++            const uint16_t v6 = sh.key_ok[16 + 2 * t + 8] ? key_value_bits(sh.keys, 16 + 2 * t + 8, kdim) : 0;
++            const uint16_t v7 = sh.key_ok[16 + 2 * t + 9] ? key_value_bits(sh.keys, 16 + 2 * t + 9, kdim) : 0;
++            const uint32_t b00 = ((uint32_t)v1 << 16) | (uint32_t)v0;
++            const uint32_t b01 = ((uint32_t)v3 << 16) | (uint32_t)v2;
++            const uint32_t b10 = ((uint32_t)v5 << 16) | (uint32_t)v4;
++            const uint32_t b11 = ((uint32_t)v7 << 16) | (uint32_t)v6;
++            float delta[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++            mma_m16n8k16(delta, pa0, b00, b01);
++            mma_m16n8k16(delta, pa1, b10, b11);
++            o[j][0] = o[j][0] * a0 + delta[0];
++            o[j][1] = o[j][1] * a0 + delta[1];
++            o[j][2] = o[j][2] * a1 + delta[2];
++            o[j][3] = o[j][3] * a1 + delta[3];
++        }
++        __syncthreads();
++    }
++
++    // Sink and final normalization.
++    if (tid < kHB) {
++        const int h = tid;
++        sh.l[h] = sh.l[h] + expf(SINK[hb + h] - sh.m[h]);
++    }
++    __syncthreads();
++    const float l0 = sh.l[g];
++    const float l1 = sh.l[g + 8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++        const int odim = dim_base + j * 8 + 2 * t;
++        __nv_bfloat16* out0 = OUT + ((size_t)row * kH + (size_t)(hb + g)) * kHD + (size_t)odim;
++        __nv_bfloat16* out1 = OUT + ((size_t)row * kH + (size_t)(hb + g + 8)) * kHD + (size_t)odim;
++        *reinterpret_cast<uint32_t*>(out0) = pack_bf16_pair(o[j][0] / l0, o[j][1] / l0);
++        *reinterpret_cast<uint32_t*>(out1) = pack_bf16_pair(o[j][2] / l1, o[j][3] / l1);
++    }
++}
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index f8490b0..e57ef85 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -39,6 +39,8 @@ pub const moe_prefill_fp8: []const u8 = if (available) &Blob("fatbin_moe_prefill
+ pub const dense_fp8: []const u8 = if (available) &Blob("fatbin_dense_fp8").bytes else &.{};
+ /// FP8 Engram wkv (engram_fp8.cu; TF_DS_ENGRAM_WKV_FP8).
+ pub const engram_fp8: []const u8 = if (available) &Blob("fatbin_engram_fp8").bytes else &.{};
++/// Native BN=32 FP4 sparse attention for prompt chunks (dsv41_sparse_attn_native.cu; TF_DS_SPARSE_ATTN_NATIVE=1).
++pub const dsv41_sparse_attn_native: []const u8 = if (available) &Blob("fatbin_dsv41_sparse_attn_native").bytes else &.{};
+ /// The GLM port's spill block staging (dsv41_port.cu; families/dsv41/port_kernels.zig). Opt in: embedded only by a
+ /// build with -Dport_kernels, else empty (Port.load: error.NoPortKernels).
+ pub const dsv41_port: []const u8 = if (available and options.has_dsv41_port) &Blob("fatbin_dsv41_port").bytes else &.{};
+diff --git a/zig/src/families/dsv41/dsv41.zig b/zig/src/families/dsv41/dsv41.zig
+index 97c9784..caf977b 100644
+--- a/zig/src/families/dsv41/dsv41.zig
++++ b/zig/src/families/dsv41/dsv41.zig
+@@ -26,6 +26,7 @@ pub const exl3_linear = @import("exl3_linear.zig");
+ pub const tri_norm = @import("tri_norm.zig");
+ pub const tri_index = @import("tri_index.zig");
+ pub const tri_attn = @import("tri_attn.zig");
++pub const sparse_attn_native = @import("sparse_attn_native.zig");
+ pub const tri_markov = @import("tri_markov.zig");
+ pub const tri_hc = @import("tri_hc.zig");
+ pub const exl3_prefill = @import("exl3_prefill.zig");
+@@ -86,6 +87,7 @@ test {
+     refAll(tri_norm);
+     refAll(tri_index);
+     refAll(tri_attn);
++    refAll(sparse_attn_native);
+     refAll(tri_markov);
+     refAll(tri_hc);
+     refAll(exl3_prefill);
+diff --git a/zig/src/families/dsv41/lanes_main.zig b/zig/src/families/dsv41/lanes_main.zig
+index 2e46f0f..07d4fe8 100644
+--- a/zig/src/families/dsv41/lanes_main.zig
++++ b/zig/src/families/dsv41/lanes_main.zig
+@@ -9,6 +9,7 @@
+ //! line a request, then the summary. FILE: zrec_lanereq.py's requests (prompt ids, max_tokens, sampling, expect_sha).
+ //! KIT_DIR: a gate dir's aot/, cubins/, RoPE tables (as many rows as the pool) and engram.json.
+ //! TF_DS_PROMPT_WINDOW_ROWS and TF_DS_PROMPT_GEMM_ROWS (64 and 128 unset) are read here as the served process reads them: set them alike on every rank.
++//! TF_DS_SPARSE_ATTN_NATIVE=1 is read here into model.Options too (the native BN=32 FP4 sparse attention prompt path; default off; both ranks agree).
+ //! The spill tier (GPU validation of keep, evict, restore and restart without the HTTP server): every rank takes
+ //! --spill-dir DIR --spill-gib G [--spill-min-free-gib F] [--spill-min-tokens T] [--spill-quota Q]
+ //! [--spill-staging-mib M] (else TF_DS_SPILL_DIR, TF_DS_SPILL_GIB, ... and TF_SPILL_TURNS / TF_SPILL_FLUSH_MS; the
+@@ -115,6 +116,7 @@ pub fn main(init: std.process.Init) !u8 {
+     };
+     o.window_rows = try dsv41.prompt_rows.windowFromEnv();
+     o.gemm_rows = try dsv41.prompt_rows.gemmFromEnv();
++    o.sparse_attn_native = dsv41.sparse_attn_native.parseFlag(if (std.c.getenv(dsv41.sparse_attn_native.env_name)) |v| std.mem.span(v) else null);
+     var requests_file: ?[]const u8 = null;
+     var parallel: ?usize = null; // default: every stream of the pool
+     var arena_gib: ?usize = null;
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index 6e5ec15..b47e303 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -39,6 +39,7 @@ const shard = @import("shard.zig");
+ const shard_ops = @import("shard_ops.zig");
+ const prompt_rows = @import("prompt_rows.zig");
+ const expert_prune = @import("expert_prune.zig");
++const sparse_attn_native = @import("sparse_attn_native.zig");
+ 
+ /// The served prompt chunk (TF_DS_PREFILL_CHUNK): a prompt runs in chunks that start at its multiples.
+ pub const chunk_rows = 4096;
+@@ -125,6 +126,7 @@ pub const Options = struct {
+     side: bool = false, // the mixes' side work on a stream of its own (round.Round.useSide)
+     prefetch: bool = false, // the paced L2 prefetch (round.Round.usePrefetch)
+     engram_aio: bool = false, // a round's Engram reads by Linux AIO on O_DIRECT (else the reader pool)
++    sparse_attn_native: bool = false, // TF_DS_SPARSE_ATTN_NATIVE=1: native BN=32 FP4 sparse attention for prompt chunks (default off; both ranks agree)
+     arena_bytes: usize = 0, // the device arena's first block (0: it grows from 256 MiB blocks as the buffers ask)
+     round_rows: usize = round.default_rows, // a round's rows at most (TF_DS_ROUND_ROWS; the four-node lane's 48)
+     plain_rows: usize = round.default_rows, // a mixed pack's plain linear runs over at least these rows (TF_DS_PLAIN_ROWS; 0: the round's own)
+@@ -389,6 +391,14 @@ pub const Model = struct {
+         if (!cuda.kernels.available) return error.NoKernelImages;
+         m.ops = try ops_mod.Ops.load(d, cuda.kernels.torch_pointwise, cuda.kernels.torch_movement, cuda.kernels.dsv41_ops);
+         errdefer m.ops.unload();
++        // TF_DS_SPARSE_ATTN_NATIVE=1: load the native prompt sparse-attention kernel only when enabled and embedded;
++        // a missing image or a failed load leaves the AOT `_sparse_attn_part` path in place.
++        if (o.sparse_attn_native and cuda.kernels.dsv41_sparse_attn_native.len > 0) {
++            m.ops.sparse_attn_native = sparse_attn_native.Kernels.load(d, cuda.kernels.dsv41_sparse_attn_native) catch |err| blk: {
++                std.log.warn("dsv41: sparse attn native load failed ({s}); using the AOT path", .{@errorName(err)});
++                break :blk null;
++            };
++        }
+         m.ex = try exact.Exact.load(d, cuda.kernels.dsv41_torch);
+         errdefer m.ex.unload();
+ 
+@@ -577,7 +587,7 @@ pub const Model = struct {
+     /// (the follower lane has no --context). Ranks on different prompt rows refuse too (PromptRowsMismatch): they would
+     /// launch different kernels for one chunk and sum wrong partials.
+     fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize) !Agreed {
+-        const n: usize = 6;
++        const n: usize = 7;
+         const bad_setting: u64 = 0xff;
+         const mine = [n]u64{
+             if (want_mode) |x| @backingInt(x) else |_| bad_setting,
+@@ -586,6 +596,7 @@ pub const Model = struct {
+             o.round_rows,
+             o.window_rows,
+             o.gemm_rows,
++            @intFromBool(o.sparse_attn_native),
+         };
+         var dev = try cuda.DeviceBuffer.alloc(m.ctx.d, (1 + o.world) * n * 8);
+         defer dev.free();
+@@ -603,6 +614,7 @@ pub const Model = struct {
+             if (r[0] == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
+             if (r[0] != all[0][0] or r[1] != all[0][1] or r[3] != all[0][3]) return error.KvShardMismatch;
+             if (r[4] != all[0][4] or r[5] != all[0][5]) return error.PromptRowsMismatch;
++            if (r[6] != all[0][6]) return error.SparseAttnNativeMismatch;
+             if (r[2] != 0 and all[0][2] != 0 and r[2] != all[0][2]) return error.KvShardMismatch;
+         }
+         const window = if (own_window) |w| w else if (all[0][2] != 0) all[0][2] else pool;
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+index 4501ce8..7ea498d 100644
+--- a/zig/src/families/dsv41/native.zig
++++ b/zig/src/families/dsv41/native.zig
+@@ -40,6 +40,8 @@
+ //!   TF_DS_HC_SIDE=1                             the mixes' side work on a stream of its own
+ //!   TF_DS_L2_PREFETCH=1                         the paced L2 prefetch of the next kernels' weights
+ //!   TF_DS_ENGRAM_AIO=1                          a round's Engram reads by Linux AIO on O_DIRECT
++//!   TF_DS_SPARSE_ATTN_NATIVE=1                  the native BN=32 FP4 sparse attention kernel replaces the prompt
++//!                                               AOT `_sparse_attn_part` launch (default off; both ranks agree)
+ //!   TF_DS_PREFILL_SLICE=<layers>                (rank 0; with TF_DS_PREFILL_INTERLEAVE_MS) a prompt chunk runs this many layers
+ //!                                               (1 .. 40) at a time and one decode round runs between slices, so the decoding
+ //!                                               streams stall a slice, not a chunk (unset or 0: the whole chunk; a follower
+@@ -98,6 +100,7 @@ const kv_lanes = @import("kv_lanes.zig");
+ const api = @import("engine_api");
+ const comm = @import("comm.zig");
+ const rdma = @import("rdma.zig");
++const sparse_attn_native = @import("sparse_attn_native.zig");
+ 
+ pub const model_type = "deepseek_v41";
+ pub const formats: []const []const u8 = &.{"exl3-mul1"};
+@@ -256,6 +259,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         .round_ms = if (getenv("TF_DS_ROUND_MS")) |v| lanes_mod.parseMs(std.heap.page_allocator, v) catch return error.BadRoundMs else null,
+         .streams = if (getenv("TF_DS_STREAMS")) |v| std.fmt.parseInt(usize, v, 10) catch return error.BadStreams else model.max_streams_default,
+         .slice_layers = if (getenv(model.slice_env)) |v| model.parseSliceLayers(v) catch return error.BadSliceLayers else 0,
++        .sparse_attn_native = sparse_attn_native.parseFlag(getenv(sparse_attn_native.env_name)),
+     };
+     st.m = try model.Model.open(gpa, io, ctx, mo);
+     errdefer st.m.close();
+@@ -671,6 +675,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.BadPromptWindowRows => rows_mod.window_hint,
+         error.BadPromptGemmRows => rows_mod.gemm_hint,
+         error.PromptRowsMismatch => "TF_DS_PROMPT_WINDOW_ROWS / TF_DS_PROMPT_GEMM_ROWS: the ranks run different prompt paths; set them alike on every rank (tf-dsv41-lanes reads them too)",
++        error.SparseAttnNativeMismatch => "TF_DS_SPARSE_ATTN_NATIVE: the ranks disagree (one has the native BN=32 FP4 sparse attention path on and the other off): set TF_DS_SPARSE_ATTN_NATIVE=1 (or unset) alike on every rank",
+         error.BadRoundRows => "TF_DS_ROUND_ROWS: a round's rows at most, 16 .. 48",
+         error.BadPassRows => "TF_DS_PASS_ROWS: a multiple of 2,048 from 2,048 to the build's pass rows; TF_DS_PASS_FROM: a position",
+         error.BadGraphCap => "TF_DS_GRAPH_CAP: the captured CUDA graphs kept at most, a count (0: all)",
+@@ -732,6 +737,7 @@ test "refusals name what to set" {
+     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.BadPromptWindowRows).?, "TF_DS_PROMPT_WINDOW_ROWS") != null);
+     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.BadPromptGemmRows).?, "TF_DS_PROMPT_GEMM_ROWS") != null);
+     try std.testing.expect(std.mem.indexOf(u8, explain(null, error.PromptRowsMismatch).?, "TF_DS_PROMPT_GEMM_ROWS") != null);
++    try std.testing.expect(std.mem.indexOf(u8, explain(null, error.SparseAttnNativeMismatch).?, "TF_DS_SPARSE_ATTN_NATIVE") != null);
+     for ([_]anyerror{ error.BadPart, error.WindowTooWide, error.FetchTooLarge, error.BadFetch, error.NoKvShard, error.CrossesPart, error.ShardDiverged, error.StaleExtent, error.TransferFailed, error.TransferTimeout, error.KvShardNotStarted, error.BadPlan, error.ShardRingOrder, error.BadRingRows }) |err|
+         try std.testing.expect(std.mem.indexOf(u8, explain(null, err).?, "TF_DS_KV_SHARD=0") != null);
+     for ([_]anyerror{ error.KvShardSettingsMismatch, error.BadKvShardRing }) |err|
+diff --git a/zig/src/families/dsv41/ops.zig b/zig/src/families/dsv41/ops.zig
+index f6bbe60..944280f 100644
+--- a/zig/src/families/dsv41/ops.zig
++++ b/zig/src/families/dsv41/ops.zig
+@@ -8,6 +8,7 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const expert_prune = @import("expert_prune.zig");
+ const engram_fp8 = @import("engram_fp8.zig");
++const sparse_attn_native = @import("sparse_attn_native.zig");
+ 
+ /// launch_shape.h's tf_launch_blocks: a block a `threads` elements, at most 65535.
+ fn blocks(count: usize, threads: usize) u32 {
+@@ -66,6 +67,7 @@ pub const Ops = struct {
+     keyed_noise: ?cuda.Function = null, // TF_DS_T26_KEYED_DRAFT, looked up only when on
+     draw_rows: ?cuda.Function = null, // TF_DS_T27_DEVICE_DRAW, looked up only when on
+     engram_fp8: ?engram_fp8.Kernels = null, // 0088: FP8 Engram wkv (#263)
++    sparse_attn_native: ?sparse_attn_native.Kernels = null, // 0092: native BN=32 FP4 sparse attention (TF_DS_SPARSE_ATTN_NATIVE=1)
+ 
+     /// The three images (cuda.kernels.torch_pointwise, torch_movement and dsv41_ops, or the fatbins' bytes).
+     pub fn load(d: *const cuda.Driver, pointwise: []const u8, movement: []const u8, family: []const u8) !Ops {
+@@ -116,6 +118,7 @@ pub const Ops = struct {
+ 
+     pub fn unload(o: *Ops) void {
+         if (o.engram_fp8) |*k| k.unload();
++        if (o.sparse_attn_native) |*k| k.unload();
+         o.pointwise.unload();
+         o.movement.unload();
+         o.family.unload();
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index 5954044..13c5dc1 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -19,6 +19,7 @@ const tri_basic = @import("tri_basic.zig");
+ const tri_hc = @import("tri_hc.zig");
+ const tri_norm = @import("tri_norm.zig");
+ const tri_attn = @import("tri_attn.zig");
++const sparse_attn_native = @import("sparse_attn_native.zig");
+ const tri_markov = @import("tri_markov.zig");
+ const exl3_prefill = @import("exl3_prefill.zig");
+ const exl3_experts = @import("exl3_experts.zig");
+@@ -1177,6 +1178,8 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
+         .scale = scale(hd),
+         .window = c.window,
+         .one_split = one_split,
++        // TF_DS_SPARSE_ATTN_NATIVE=1: the loaded native prompt kernel; null (off or load failure) keeps AOT.
++        .native = if (e.ops.sparse_attn_native) |*k| .{ .ctx = @ptrCast(k), .launch = sparse_attn_native.launchThunk } else null,
+     };
+     // TF_DS_KV_SHARD: the extent's compressed rows are on its owner only: the picked ones fetched to the other rank
+     if (cs.own != null and n_idx > 0) try shardAttend(e, ch, cs, attn, n_comp_end) else try tri_attn.sparseAttn(e.t, attn);
+diff --git a/zig/src/families/dsv41/sparse_attn_native.zig b/zig/src/families/dsv41/sparse_attn_native.zig
+new file mode 100644
+index 0000000..01ea501
+--- /dev/null
++++ b/zig/src/families/dsv41/sparse_attn_native.zig
+@@ -0,0 +1,250 @@
++//! 0092: native BN=32 FP4 sparse attention for DeepSeek-V4.1 prompt chunks (register-resident Q and output
++//! accumulators, shared-staged keys, on-the-fly FP4/E4M3 decode into bf16 MMA fragments)
++//! (TF_DS_SPARSE_ATTN_NATIVE=1, default off; the AOT `_sparse_attn_part` path stays default/fallback).
++//!
++//! The kernel is device-only (zig/kernels/cuda/dsv41_sparse_attn_native.cu): one CTA per (row, 16-head group),
++//! 8 warps, 2 CTAs/SM, 49,504 B dynamic shared memory. It implements the prompt shape FINAL=1, RING=0, PACKED=1,
++//! HAS_COMP=1, HAS_BASE=0, SPLITS=1, H=32, HD=512, WIN=128, BN=32, top-512 picks, with the settled half-split
++//! nibble layout and block-16 E4M3 scales (docs/fp4-layout-oracle-unblock-2026-12-22.md). The module loads the
++//! fatbin via cuda.Module.load and launches through cuda.launch.launch; any unsupported shape/mode, a missing
++//! kernel image or a failed load/launch leaves the AOT path in place.
++//!
++//! Design lineage: janght-cuda's FP4 sparse attention (MIT); implementation written for TensorFold's dsv41 engine.
++const std = @import("std");
++const cuda = @import("cuda");
++
++/// TF_DS_SPARSE_ATTN_NATIVE=1 opts into the native prompt kernel (unset or any other value: off).
++pub const env_name: [:0]const u8 = "TF_DS_SPARSE_ATTN_NATIVE";
++
++pub const kThreads: u32 = 256;
++pub const kWarps: usize = 8;
++pub const kHB: usize = 16;
++pub const kH: usize = 32;
++pub const kHD: usize = 512;
++pub const kWindow: usize = 128;
++pub const kBN: usize = 32;
++pub const kWB: usize = kWindow / kBN;
++/// Prompt chunks use at most the model's top-512 picks.
++pub const kPickMax: usize = 512;
++/// Dynamic shared memory bytes of dsv41_sparse_attn_native.cu's Shared struct (static_assert in the kernel).
++pub const smem_bytes: u32 = 49504;
++
++/// TF_DS_SPARSE_ATTN_NATIVE's text as the flag: only "1" enables the native path.
++pub fn parseFlag(value: ?[]const u8) bool {
++    const v = value orelse return false;
++    return std.mem.eql(u8, v, "1");
++}
++
++/// The flag as read from the process environment (read once per call; the value is also parsed into
++/// model.Options by native.zig and lanes_main.zig and agreed between ranks in Model.agree).
++pub fn enabledFromEnv() bool {
++    return parseFlag(if (std.c.getenv(env_name)) |v| std.mem.span(v) else null);
++}
++
++/// The prompt sparse-attention shape/mode the native kernel implements.
++pub const Eligibility = struct {
++    rows: usize,
++    h: usize,
++    hd: usize,
++    window: usize,
++    ring: bool,
++    fp4: bool,
++    has_comp: bool,
++    has_idx: bool,
++    n_idx: usize,
++    has_base: bool,
++    split: usize,
++    final: bool,
++};
++
++/// True only for the AOT prompt variant: FINAL=1, RING=0, PACKED=1, HAS_COMP=1, HAS_BASE=0, SPLITS=1,
++/// H=32, HD=512, WIN=128, BN=32, top-512 picks, n_idx rounded to a multiple of 16.
++pub fn supports(e: Eligibility) bool {
++    return e.rows > 0 and
++        e.h == kH and
++        e.hd == kHD and
++        e.window == kWindow and
++        !e.ring and
++        e.fp4 and
++        e.has_comp and
++        e.has_idx and
++        e.n_idx > 0 and
++        e.n_idx <= kPickMax and
++        e.n_idx % 16 == 0 and
++        !e.has_base and
++        e.split == 1 and
++        e.final;
++}
++
++/// Pick blocks of a padded pick list: cdiv(n_idx, 32) (the native kernel loops this count with the
++/// t + n < n_idx mask; the AOT prompt variant rounds it up to a power of two).
++pub fn pickBlocks(n_idx: usize) usize {
++    return (n_idx + kBN - 1) / kBN;
++}
++
++/// Arguments of tf_dsv41_sparse_attn_native, in kernel order.
++pub const Args = struct {
++    q: u64,
++    wsrc: u64,
++    wlo: u64,
++    comp: u64,
++    csc: u64,
++    idx: u64,
++    pos: u64,
++    sink: u64,
++    out: u64,
++    scale: f32,
++    rows: usize,
++    n_idx: usize,
++};
++
++/// The kernel's launch geometry: grid (rows, H/HB = 2, 1), block 256 (8 warps), 49,504 B dynamic shared.
++pub fn launchConfig(rows: usize) cuda.Config {
++    return .{
++        .grid = .{ .x = @intCast(rows), .y = @intCast(kH / kHB), .z = 1 },
++        .block = .{ .x = kThreads, .y = 1, .z = 1 },
++        .shared = smem_bytes,
++    };
++}
++
++/// The kernel's argument block, in the same order as tf_dsv41_sparse_attn_native's parameters.
++pub fn buildArgs(a: Args) cuda.Args {
++    var args: cuda.Args = .{};
++    args.add(a.q);
++    args.add(a.wsrc);
++    args.add(a.wlo);
++    args.add(a.comp);
++    args.add(a.csc);
++    args.add(a.idx);
++    args.add(a.pos);
++    args.add(a.sink);
++    args.add(a.out);
++    args.add(a.scale);
++    args.add(@as(c_int, @intCast(a.n_idx)));
++    return args;
++}
++
++pub const Kernels = struct {
++    module: cuda.Module,
++    kernel: cuda.Function,
++
++    /// Loads the fatbin image and resolves tf_dsv41_sparse_attn_native; opts into >48 KiB dynamic shared.
++    pub fn load(d: *const cuda.Driver, image: []const u8) !Kernels {
++        if (image.len == 0) return error.NoSparseAttnNativeImage;
++        var m = try cuda.Module.load(d, image);
++        errdefer m.unload();
++        const f = try m.function("tf_dsv41_sparse_attn_native");
++        try f.allowDynamicShared(smem_bytes);
++        return .{ .module = m, .kernel = f };
++    }
++
++    pub fn unload(k: *Kernels) void {
++        k.module.unload();
++        k.* = undefined;
++    }
++
++    pub fn launch(k: *const Kernels, s: cuda.Stream, a: Args) !void {
++        var args = buildArgs(a);
++        try cuda.launch.launch(k.kernel, launchConfig(a.rows), s, &args);
++    }
++};
++
++/// tri_attn.NativeLaunch's callback: launches the loaded kernel through the driver.
++pub fn launchThunk(ctx: *const anyopaque, stream: cuda.Stream, a: Args) anyerror!void {
++    const k: *const Kernels = @ptrCast(@alignCast(ctx));
++    return k.launch(stream, a);
++}
++
++test "TF_DS_SPARSE_ATTN_NATIVE: only 1 enables the opt-in flag" {
++    try std.testing.expect(!parseFlag(null));
++    try std.testing.expect(!parseFlag(""));
++    try std.testing.expect(!parseFlag("0"));
++    try std.testing.expect(!parseFlag("true"));
++    try std.testing.expect(!parseFlag(" 1"));
++    try std.testing.expect(parseFlag("1"));
++}
++
++test "native sparse attention eligibility is the prompt packed-FP4 shape only" {
++    const good: Eligibility = .{
++        .rows = 17,
++        .h = 32,
++        .hd = 512,
++        .window = 128,
++        .ring = false,
++        .fp4 = true,
++        .has_comp = true,
++        .has_idx = true,
++        .n_idx = 512,
++        .has_base = false,
++        .split = 1,
++        .final = true,
++    };
++    try std.testing.expect(supports(good));
++    var e = good;
++    e.rows = 1;
++    e.n_idx = 80;
++    try std.testing.expect(supports(e));
++
++    inline for (.{
++        .{ .field = "rows", .value = 0 },
++        .{ .field = "h", .value = 16 },
++        .{ .field = "hd", .value = 256 },
++        .{ .field = "window", .value = 64 },
++        .{ .field = "ring", .value = true },
++        .{ .field = "fp4", .value = false },
++        .{ .field = "has_comp", .value = false },
++        .{ .field = "has_idx", .value = false },
++        .{ .field = "n_idx", .value = 0 },
++        .{ .field = "n_idx", .value = 70 }, // must be the padded (multiple-of-16) n_idx
++        .{ .field = "n_idx", .value = 528 }, // > top-512
++        .{ .field = "has_base", .value = true },
++        .{ .field = "split", .value = 8 },
++        .{ .field = "final", .value = false },
++    }) |case| {
++        var bad = good;
++        @field(bad, case.field) = case.value;
++        try std.testing.expect(!supports(bad));
++    }
++}
++
++test "native sparse attention launch config and argument order" {
++    const cfg = launchConfig(17);
++    try std.testing.expectEqual(@as(c_uint, 17), cfg.grid.x);
++    try std.testing.expectEqual(@as(c_uint, 2), cfg.grid.y);
++    try std.testing.expectEqual(@as(c_uint, 1), cfg.grid.z);
++    try std.testing.expectEqual(@as(c_uint, 256), cfg.block.x);
++    try std.testing.expectEqual(@as(c_uint, 1), cfg.block.y);
++    try std.testing.expectEqual(@as(c_uint, 1), cfg.block.z);
++    try std.testing.expectEqual(smem_bytes, cfg.shared);
++
++    const a: Args = .{
++        .q = 0x100,
++        .wsrc = 0x200,
++        .wlo = 0x300,
++        .comp = 0x400,
++        .csc = 0x500,
++        .idx = 0x600,
++        .pos = 0x700,
++        .sink = 0x800,
++        .out = 0x900,
++        .scale = 0.044194173,
++        .rows = 17,
++        .n_idx = 80,
++    };
++    const args = buildArgs(a);
++    try std.testing.expectEqual(@as(usize, 11), args.count);
++    try std.testing.expectEqual(@as(?u64, 0x100), args.integer(0));
++    try std.testing.expectEqual(@as(?u64, 0x200), args.integer(1));
++    try std.testing.expectEqual(@as(?u64, 0x300), args.integer(2));
++    try std.testing.expectEqual(@as(?u64, 0x400), args.integer(3));
++    try std.testing.expectEqual(@as(?u64, 0x500), args.integer(4));
++    try std.testing.expectEqual(@as(?u64, 0x600), args.integer(5));
++    try std.testing.expectEqual(@as(?u64, 0x700), args.integer(6));
++    try std.testing.expectEqual(@as(?u64, 0x800), args.integer(7));
++    try std.testing.expectEqual(@as(?u64, 0x900), args.integer(8));
++    try std.testing.expectEqual(@as(?u64, @as(u32, @bitCast(a.scale))), args.integer(9));
++    try std.testing.expectEqual(@as(?u64, 80), args.integer(10));
++    try std.testing.expectEqual(@as(usize, 16), pickBlocks(512));
++    try std.testing.expectEqual(@as(usize, 3), pickBlocks(80));
++    try std.testing.expectEqual(@as(usize, 1), pickBlocks(16));
++}
+diff --git a/zig/src/families/dsv41/tri_attn.zig b/zig/src/families/dsv41/tri_attn.zig
+index 70f5e9e..2e1d957 100644
+--- a/zig/src/families/dsv41/tri_attn.zig
++++ b/zig/src/families/dsv41/tri_attn.zig
+@@ -3,6 +3,7 @@
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const tri = @import("tri.zig");
++const sparse_attn_native = @import("sparse_attn_native.zig");
+ const aot = cuda.aot;
+ const Tri = tri.Tri;
+ const u = tri.u;
+@@ -35,6 +36,13 @@ pub const Rot = struct { cos: u64, sin: u64, rd: usize, suh: u64, xh: u64, gh: u
+ /// A split call's partials (rows <= decode_rows; Python allocates them): pm, pl fp32 [R * H * 8], po fp32 [R * H * 8 * HD].
+ pub const Parts = struct { pm: u64, pl: u64, po: u64 };
+ 
++/// Opt-in native prompt sparse attention (TF_DS_SPARSE_ATTN_NATIVE=1; loaded and enabled by model/prompt).
++/// The callback is tri_attn's seam to sparse_attn_native.launchThunk; tests inject a recording hook.
++pub const NativeLaunch = struct {
++    ctx: *const anyopaque,
++    launch: *const fn (ctx: *const anyopaque, stream: cuda.Stream, args: sparse_attn_native.Args) anyerror!void,
++};
++
+ /// sparse_attn's arguments, Python's keyword defaults as field defaults.
+ pub const Attn = struct {
+     /// q [rows, h, hd] bf16; out the same shape (Python: empty_like(q) when not given)
+@@ -69,6 +77,8 @@ pub const Attn = struct {
+     parts: Parts = .{ .pm = 0, .pl = 0, .po = 0 },
+     /// a small prompt chunk run as a large one (one split, out directly: the prompt chunks' variant)
+     one_split: bool = false,
++    /// TF_DS_SPARSE_ATTN_NATIVE=1: the native prompt kernel replaces the AOT prompt launch when eligible
++    native: ?NativeLaunch = null,
+ };
+ 
+ /// sparse_attn: q -> out (o [R, H, HD]); window keys from wsrc, compressed keys comp[idx[r, j]].
+@@ -102,6 +112,45 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
+     if (based and !a.ring) return error.BasesNeedRing;
+     const rbase = a.wbase orelse a.pos;
+     const cbase = if (based) a.cbase orelse a.wbase.? else a.pos;
++    // TF_DS_SPARSE_ATTN_NATIVE=1: the native prompt kernel (FINAL=1, RING=0, PACKED=1, HAS_COMP=1,
++    // HAS_BASE=0, SPLITS=1) replaces the AOT prompt launch; unsupported shapes/modes keep AOT.
++    if (a.native) |n| {
++        const elig: sparse_attn_native.Eligibility = .{
++            .rows = a.rows,
++            .h = a.h,
++            .hd = a.hd,
++            .window = a.window,
++            .ring = a.ring,
++            .fp4 = pack,
++            .has_comp = has,
++            .has_idx = a.idx != 0,
++            .n_idx = n_idx,
++            .has_base = based,
++            .split = sp,
++            .final = final,
++        };
++        if (sparse_attn_native.supports(elig)) {
++            const args: sparse_attn_native.Args = .{
++                .q = a.q,
++                .wsrc = a.wsrc,
++                .wlo = a.wlo,
++                .comp = codes,
++                .csc = csc,
++                .idx = a.idx,
++                .pos = a.pos,
++                .sink = a.sink,
++                .out = a.out,
++                .scale = a.scale,
++                .rows = a.rows,
++                .n_idx = n_idx,
++            };
++            if (n.launch(n.ctx, t.stream, args)) |_| {
++                return;
++            } else |err| {
++                std.log.warn("dsv41: sparse attn native launch failed ({s}); using the AOT path", .{@errorName(err)});
++            }
++        }
++    }
+     // switch "attn_pf" (on in the served build): a split's window keys into L2 before its PDL wait
+     const wpf = a.ring and !final;
+     try t.run("_sparse_attn_part", .{ u(a.rows), u(groups), u(sp) }, &.{
+@@ -259,3 +308,124 @@ test "fp4_qd_p2 launches as recorded" {
+         }
+     }.call);
+ }
++
++test "native sparse attention replaces the AOT prompt launch when eligible and falls back otherwise" {
++    const Hook = struct {
++        var calls: usize = 0;
++        var last: ?sparse_attn_native.Args = null;
++        var fail: bool = false;
++        fn launch(_: *const anyopaque, _: cuda.Stream, args: sparse_attn_native.Args) anyerror!void {
++            calls += 1;
++            last = args;
++            if (fail) return error.LaunchFailed;
++        }
++    };
++    var dummy: u8 = 0;
++    const native: NativeLaunch = .{ .ctx = @ptrCast(&dummy), .launch = Hook.launch };
++    const comp: Comp = .{ .fp4 = .{ .codes = 0x600, .scales = 0x700 } };
++    const base: Attn = .{
++        .q = 0x100,
++        .out = 0x200,
++        .rows = 17,
++        .h = 32,
++        .hd = 512,
++        .sink = 0x300,
++        .wsrc = 0x400,
++        .wsrc_rows = 17,
++        .wlo = 0x500,
++        .ring = false,
++        .comp = comp,
++        .idx = 0x800,
++        .n_idx = 70,
++        .pos = 0x900,
++        .scale = 0.044194173,
++        .window = 128,
++        .native = native,
++    };
++
++    // Eligible prompt chunk: the native hook launches once, the AOT path is untouched, n_idx is padded to 80.
++    {
++        Hook.calls = 0;
++        Hook.last = null;
++        Hook.fail = false;
++        var log: tri.Log = .{ .gpa = std.testing.allocator };
++        defer log.deinit();
++        try sparseAttn(.{ .log = &log }, base);
++        try std.testing.expectEqual(@as(usize, 1), Hook.calls);
++        try std.testing.expectEqual(@as(usize, 0), log.items.items.len);
++        const got = Hook.last.?;
++        try std.testing.expectEqual(@as(u64, 0x100), got.q);
++        try std.testing.expectEqual(@as(u64, 0x400), got.wsrc);
++        try std.testing.expectEqual(@as(u64, 0x500), got.wlo);
++        try std.testing.expectEqual(@as(u64, 0x600), got.comp);
++        try std.testing.expectEqual(@as(u64, 0x700), got.csc);
++        try std.testing.expectEqual(@as(u64, 0x800), got.idx);
++        try std.testing.expectEqual(@as(u64, 0x900), got.pos);
++        try std.testing.expectEqual(@as(u64, 0x300), got.sink);
++        try std.testing.expectEqual(@as(u64, 0x200), got.out);
++        try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 0.044194173))), @as(u32, @bitCast(got.scale)));
++        try std.testing.expectEqual(@as(usize, 17), got.rows);
++        try std.testing.expectEqual(@as(usize, 80), got.n_idx);
++    }
++
++    // A launch error falls back to the AOT prompt launch (with the same padded n_idx and pow2 pick blocks).
++    {
++        Hook.calls = 0;
++        Hook.fail = true;
++        var log: tri.Log = .{ .gpa = std.testing.allocator };
++        defer log.deinit();
++        try sparseAttn(.{ .log = &log }, base);
++        try std.testing.expectEqual(@as(usize, 1), Hook.calls);
++        try std.testing.expectEqual(@as(usize, 1), log.items.items.len);
++        const k = log.items.items[0];
++        try std.testing.expectEqualStrings("_sparse_attn_part", k.name);
++        const n_idx = for (k.args) |x| {
++            if (std.mem.eql(u8, x.name, "n_idx")) break x.value.i32;
++        } else return error.TestUnexpectedResult;
++        try std.testing.expectEqual(@as(i32, 80), n_idx);
++        const nblk = for (k.consts) |x| {
++            if (std.mem.eql(u8, x.name, "NBLK")) break x.int;
++        } else return error.TestUnexpectedResult;
++        try std.testing.expectEqual(@as(?i64, 8), nblk);
++    }
++
++    // Ring window, bf16 comp keys and decode split shapes are unsupported and stay on AOT.
++    {
++        Hook.calls = 0;
++        Hook.fail = false;
++        var ring_attn = base;
++        ring_attn.ring = true;
++        var log: tri.Log = .{ .gpa = std.testing.allocator };
++        defer log.deinit();
++        try sparseAttn(.{ .log = &log }, ring_attn);
++        try std.testing.expectEqual(@as(usize, 0), Hook.calls);
++        try std.testing.expectEqual(@as(usize, 1), log.items.items.len);
++        try std.testing.expectEqualStrings("_sparse_attn_part", log.items.items[0].name);
++    }
++    {
++        Hook.calls = 0;
++        var bf16_attn = base;
++        bf16_attn.comp = .{ .bf16 = 0x600 };
++        var log: tri.Log = .{ .gpa = std.testing.allocator };
++        defer log.deinit();
++        try sparseAttn(.{ .log = &log }, bf16_attn);
++        try std.testing.expectEqual(@as(usize, 0), Hook.calls);
++        try std.testing.expectEqual(@as(usize, 1), log.items.items.len);
++        try std.testing.expectEqualStrings("_sparse_attn_part", log.items.items[0].name);
++    }
++    {
++        Hook.calls = 0;
++        var decode = base;
++        decode.rows = 8;
++        decode.ring = true;
++        decode.wsrc_rows = 144;
++        decode.ring_rows = 144;
++        var log: tri.Log = .{ .gpa = std.testing.allocator };
++        defer log.deinit();
++        try sparseAttn(.{ .log = &log }, decode);
++        try std.testing.expectEqual(@as(usize, 0), Hook.calls);
++        try std.testing.expectEqual(@as(usize, 2), log.items.items.len);
++        try std.testing.expectEqualStrings("_sparse_attn_part", log.items.items[0].name);
++        try std.testing.expectEqualStrings("_sparse_attn_merge", log.items.items[1].name);
++    }
++}
