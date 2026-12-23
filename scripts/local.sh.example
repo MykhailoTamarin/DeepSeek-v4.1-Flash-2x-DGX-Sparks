@@ -18,6 +18,7 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # MAX_TOKENS=262144              # default output cap when omitted by client (clamped to remaining context room)
 # Optional default sampling & auto tool-grammar settings (unset / 0 keep engine defaults; lower TEMPERATURE e.g. 0.6 with TOP_P=0.95 / TOP_K=20 can reduce long-context DSML delimiter slips):
 # TOOL_GRAMMAR=0                 # 1 passes TENSORFOLD_TOOL_GRAMMAR=1 to enforce grammar on tool_choice="auto" requests
+# TOOL_NAME_ALIAS=0              # 1 passes TENSORFOLD_TOOL_NAME_ALIAS=1 to opt-in map an unoffered DSML invoke (e.g. bash -> <server>_bash or shell) when args fit schema
 # TEMPERATURE=                   # optional default --temperature (e.g. 0.6; unset = engine default 1.0)
 # TOP_P=                         # optional default --top-p in (0, 1] (e.g. 0.95; unset = engine default 1.0)
 # TOP_K=                         # optional default --top-k >= 0 (e.g. 20; 0 disables)

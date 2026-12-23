@@ -1514,6 +1514,7 @@ class ToolGrammarAndSampling(StartRestart):
         code, out = self.run_script(["start.sh"], {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0"})
         self.assertEqual(code, 0, out)
         self.assertIn("TENSORFOLD_TOOL_GRAMMAR=0", out)
+        self.assertIn("TENSORFOLD_TOOL_NAME_ALIAS=0", out)
         for flag in ("--temperature", "--top-p", "--top-k", "--min-p"):
             self.assertNotIn(flag, out)
 
@@ -1521,10 +1522,12 @@ class ToolGrammarAndSampling(StartRestart):
         code, out = self.run_script(["start.sh"], {
             "PREPARE": "0", "DRY_RUN": "1", "VISION": "0",
             "TENSORFOLD_TOOL_GRAMMAR": "1",
+            "TENSORFOLD_TOOL_NAME_ALIAS": "1",
             "TEMPERATURE": "0.6", "TOP_P": "0.95", "TOP_K": "20", "MIN_P": "0.05",
         })
         self.assertEqual(code, 0, out)
         self.assertIn("TENSORFOLD_TOOL_GRAMMAR=1", out)
+        self.assertIn("TENSORFOLD_TOOL_NAME_ALIAS=1", out)
         self.assertIn("--temperature 0.6", out)
         self.assertIn("--top-p 0.95", out)
         self.assertIn("--top-k 20", out)
@@ -1533,15 +1536,18 @@ class ToolGrammarAndSampling(StartRestart):
         code2, out2 = self.run_script(["start.sh"], {
             "PREPARE": "0", "DRY_RUN": "1", "VISION": "0",
             "TENSORFOLD_TOOL_GRAMMAR": "1", "TOOL_GRAMMAR": "0",
+            "TENSORFOLD_TOOL_NAME_ALIAS": "1", "TOOL_NAME_ALIAS": "0",
         })
         self.assertEqual(code2, 0, out2)
         self.assertIn("TENSORFOLD_TOOL_GRAMMAR=0", out2)
+        self.assertIn("TENSORFOLD_TOOL_NAME_ALIAS=0", out2)
 
     def test_invalid_tool_grammar_or_sampling_stops_nothing(self):
         for h in ["head", "w1"]:
             self.containers(h, NAME)
         for extra, msg in [
             ({"TOOL_GRAMMAR": "2"}, "TOOL_GRAMMAR must be 0 or 1"),
+            ({"TOOL_NAME_ALIAS": "2"}, "TOOL_NAME_ALIAS must be 0 or 1"),
             ({"TEMPERATURE": "-0.1"}, "TEMPERATURE must be"),
             ({"TEMPERATURE": "abc"}, "TEMPERATURE must be"),
             ({"TOP_P": "0"}, "TOP_P must be"),
