@@ -1,0 +1,51 @@
+From 3d3360f6c5afc827610870599fc544ba7b772b72 Mon Sep 17 00:00:00 2001
+From: hackenschere <118071223+hackenschere@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 21:25:54 +0100
+Subject: [PATCH] dsv41: 0139 engram.wkv in FP8 keeps the values of the release
+
+TF_DSV41_ENGRAM_WKV_FP8=1 packed every row with the scale max / 448 and
+rounded more than 80 % of the values. The release stores these matrices as
+E4M3 with power-of-two scales, so the next power of two at or above
+max / 448 returns its values (507 and 412 of 78,643,200 differ in one half
+of the two matrices). The row-by-row kernel was used up to 16 rows, but is
+slower than the BF16 path from 12 rows on; the Tensor Core kernel, until now
+used from 17 rows, takes over from 9 rows. Default 0 is unchanged.
+---
+ zig/kernels/cuda/deepseek_v41/engram_fp8.cuh  | 6 +++++-
+ zig/src/families/deepseek_v41/kernels_ops.zig | 3 ++-
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/engram_fp8.cuh b/zig/kernels/cuda/deepseek_v41/engram_fp8.cuh
+index 51fa019e..eed36423 100644
+--- a/zig/kernels/cuda/deepseek_v41/engram_fp8.cuh
++++ b/zig/kernels/cuda/deepseek_v41/engram_fp8.cuh
+@@ -116,7 +116,11 @@ __device__ __forceinline__ void quant_bf16_rows_body(const __nv_bfloat16* __rest
+ #pragma unroll
+         for (int off = 4; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+         if (lane == 0) {
+-            const float sc = (m > 1e-30f) ? (m * (1.0f / 448.0f)) : 1.0f;
++            // The release stores engram.wkv as E4M3 with power-of-two scales, so the next power of two at or above
++            // max / 448 gives (nearly) every value back unchanged; max / 448 itself would round most of them.
++            const uint32_t bits = __float_as_uint(m / 448.0f);
++            const uint32_t exp2 = (bits >> 23) + ((bits & 0x7fffffu) != 0u ? 1u : 0u);
++            const float sc = (m > 1e-30f) ? __uint_as_float(exp2 << 23) : 1.0f;
+             sm[0] = 1.0f / sc;
+             dst_scale[row] = sc;
+         }
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 131e88a2..51c9c432 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -986,7 +986,8 @@ pub const Ops = struct {
+         const ef = &(o.f.engram_fp8 orelse return error.Unsupported);
+         const w_fp8 = w_packed;
+         const w_scale = w_packed + std.mem.alignForward(usize, n * k, 256);
+-        if (m <= 16) {
++        // From 9 rows on the row-by-row kernel is slower than the FP8 Tensor Core one (and at 12 slower than BF16).
++        if (m <= 8) {
+             const fun: cuda.Function = switch (m) {
+                 1 => ef.decode_r1,
+                 2 => ef.decode_r2,
+-- 
+2.53.0
+
