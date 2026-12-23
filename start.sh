@@ -334,6 +334,9 @@ done
 [[ "$SPARK_ATTIC_MIB" == auto || ( "$SPARK_ATTIC_MIB" =~ ^[1-9][0-9]*$ && $(( SPARK_ATTIC_MIB % 2 )) -eq 0 ) ]] || \
   die "SPARK_ATTIC_MIB must be auto or a positive even integer (multiple of 2 MiB), not $SPARK_ATTIC_MIB"
 [[ "$SPARK_ATTIC_MAX_MIB" =~ ^[1-9][0-9]*$ ]] || die "SPARK_ATTIC_MAX_MIB must be a positive integer, not $SPARK_ATTIC_MAX_MIB"
+[[ -z "$TF_CUDA_CARVEOUT" || "$TF_CUDA_CARVEOUT" =~ ^[01]$ ]] || die "TF_CUDA_CARVEOUT must be 0 (off) or 1 (on), not $TF_CUDA_CARVEOUT"
+[[ "$CARVEOUT_MIB" =~ ^(0|[1-9][0-9]*)$ ]] && (( CARVEOUT_MIB <= 2032 && CARVEOUT_MIB % 16 == 0 )) || die "TF_CUDA_CARVEOUT_MIB is 0 (off) or whole steps of 16 up to 2032, not $CARVEOUT_MIB"
+(( CARVEOUT_MIB == 0 || SPARK_ATTIC != 1 )) || die "TF_CUDA_CARVEOUT=1 and SPARK_ATTIC=1 are mutually exclusive; set SPARK_ATTIC=0 or auto (or TF_CUDA_CARVEOUT=0)"
 [[ "$IMAGES_MODE" != native || "$OWN_PREFILL" != 0 ]] || die "IMAGES_MODE=native requires OWN_PREFILL=1"
 [[ -z "${ROCE_EXT_VERBS:-}" || "$ROCE_EXT_VERBS" =~ ^(0|1)$ ]] || die "ROCE_EXT_VERBS must be 0 or 1, not $ROCE_EXT_VERBS"
 [[ -z "${ROCE_INLINE:-}" || "$ROCE_INLINE" =~ ^(0|[1-9][0-9]{0,4})$ ]] || die "ROCE_INLINE must be a non-negative integer, not $ROCE_INLINE"
@@ -341,6 +344,23 @@ done
 nccl_extra_collect
 check_workers
 need_workers
+
+# Display KV card node per rank (TF_CUDA_CARVEOUT): cardN is not stable, so an empty TF_DRM_CARD
+# auto-detects each Spark's nvidia DRM card from /dev/dri/by-path before anything is stopped.
+CARVEOUT_CARD0= CARVEOUT_CARD1=
+if (( CARVEOUT_MIB > 0 )); then
+  if [[ -n "$CARVEOUT_CARD" ]]; then
+    CARVEOUT_CARD0=$CARVEOUT_CARD; CARVEOUT_CARD1=$CARVEOUT_CARD
+  else
+    CARVEOUT_CARD0=$(carveout_card)
+    CARVEOUT_CARD1=$CARVEOUT_CARD0
+    (( DRY )) || CARVEOUT_CARD1=$(worker 1 'for p in /dev/dri/by-path/*-card; do [ -e "$p" ] || continue; c=$(readlink -f "$p"); d=$(readlink -f "/sys/class/drm/${c##*/}/device/driver" 2>/dev/null); [ "${d##*/}" = nvidia ] && { echo "$c"; exit 0; }; done; echo /dev/dri/card0') || CARVEOUT_CARD1=$CARVEOUT_CARD0
+  fi
+  [[ "$CARVEOUT_CARD0" =~ ^/dev/dri/card[0-9]+$ ]] || die "TF_DRM_CARD resolved to '$CARVEOUT_CARD0' here, not a /dev/dri/cardN node: set TF_DRM_CARD explicitly"
+  [[ "$CARVEOUT_CARD1" =~ ^/dev/dri/card[0-9]+$ ]] || die "TF_DRM_CARD resolved to '$CARVEOUT_CARD1' on $(worker_host 1), not a /dev/dri/cardN node: set TF_DRM_CARD explicitly"
+  (( DRY )) || [[ -e "$CARVEOUT_CARD0" ]] || die "the TF_DRM_CARD node $CARVEOUT_CARD0 does not exist here: set TF_DRM_CARD explicitly"
+  log "Display KV: TF_CUDA_CARVEOUT=1, ${CARVEOUT_MIB} MiB on $CARVEOUT_CARD0 here, $CARVEOUT_CARD1 on $(worker_host 1)"
+fi
 
 # Rank 0 command
 SERVE=(tensorfold-dsv41 serve /model --host "$HOST" --port "$PORT" --name "$SERVED_NAME"
@@ -745,6 +765,14 @@ fi
 start_vision
 vision_unlock
 
+CARVEOUT_DEV0=() CARVEOUT_DEV1=() CARVEOUT_ENV0=() CARVEOUT_ENV1=()
+if (( CARVEOUT_MIB > 0 )); then
+  CARVEOUT_DEV0=("--device" "$CARVEOUT_CARD0:$CARVEOUT_CARD0:rw")
+  CARVEOUT_DEV1=("--device" "$CARVEOUT_CARD1:$CARVEOUT_CARD1:rw")
+  CARVEOUT_ENV0=("TF_DRM_CARD=$CARVEOUT_CARD0")
+  CARVEOUT_ENV1=("TF_DRM_CARD=$CARVEOUT_CARD1")
+fi
+
 ATTIC_VOL_R1=""
 ATTIC_ENV_R1=()
 if (( ATTIC_ACTIVE[1] == 1 )); then
@@ -766,7 +794,7 @@ if [[ "$SESSION_DISK" == 1 ]]; then
 fi
 cmd1="tf-dsv41 follow /model /assets"
 remote="mkdir -p $WORKER_PREPARED_DIR${SESSION_MKDIR_R1} $WORKER_RUNTIME_CACHE_DIR $WORKER_RUNTIME_CACHE_DIR/file-digests && \
-  docker run -d --name $CONTAINER_NAME $RUN_ARGS $SECCOMP_ARG_WORKER \
+  docker run -d --name $CONTAINER_NAME $RUN_ARGS $SECCOMP_ARG_WORKER ${CARVEOUT_DEV1[*]} \
     -v $WORKER_MODEL_DIR:/model:ro \
     -v $WORKER_ENGRAM_DIR:/engram:ro \
     -v $WORKER_ASSETS_DIR:/assets:ro \
@@ -776,7 +804,7 @@ remote="mkdir -p $WORKER_PREPARED_DIR${SESSION_MKDIR_R1} $WORKER_RUNTIME_CACHE_D
     -v $WORKER_RUNTIME_CACHE_DIR:/cache \
     -v $WORKER_RUNTIME_CACHE_DIR/file-digests:/root/.cache/tensorfold/file-digests \
     ${ATTIC_VOL_R1} \
-    $(envs "${ENGINE_ENV[@]}" "${ATTIC_ENV_R1[@]}" "TF_TP_RANK=1" "TF_TP_ROCE_HCA=${NODE_HCAS[1]}") \
+    $(envs "${ENGINE_ENV[@]}" "${ATTIC_ENV_R1[@]}" "${CARVEOUT_ENV1[@]}" "TF_TP_RANK=1" "TF_TP_ROCE_HCA=${NODE_HCAS[1]}") \
     $(rank_nccl_env 1) \
     $IMAGE $cmd1"
 
@@ -787,7 +815,7 @@ else
   worker 1 "$remote" >/dev/null || die "could not start rank 1 on $(worker_host 1)"
 fi
 
-here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
+here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL "${CARVEOUT_DEV0[@]}"
       -v "$MODEL_DIR:/model:ro"
       -v "$HEAD_ENGRAM_DIR:/engram:ro"
       -v "$ASSETS_DIR:/assets:ro"
@@ -808,7 +836,7 @@ if (( ATTIC_ACTIVE[0] == 1 )); then
     "TF_CUDA_CARVEOUT_MIB=${ATTIC_MIB[0]}"
   )
 fi
-for x in "${ENGINE_ENV[@]}" "${ATTIC_ENV_R0[@]}" "TF_TP_RANK=0" "TF_TP_ROCE_HCA=${NODE_HCAS[0]}"; do here+=(-e "$x"); done
+for x in "${ENGINE_ENV[@]}" "${ATTIC_ENV_R0[@]}" "${CARVEOUT_ENV0[@]}" "TF_TP_RANK=0" "TF_TP_ROCE_HCA=${NODE_HCAS[0]}"; do here+=(-e "$x"); done
 rank_nccl_args 0
 here+=("${NCCL_ARGS[@]}" "$IMAGE" "${SERVE[@]}")
 

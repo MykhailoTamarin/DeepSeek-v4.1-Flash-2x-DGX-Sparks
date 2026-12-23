@@ -279,6 +279,35 @@ SPARK_ATTIC_KEY_FILE="${SPARK_ATTIC_KEY_FILE:-/etc/spark-attic/key}"
 SPARK_ATTIC_STATUS_FILE="${SPARK_ATTIC_STATUS_FILE:-/run/spark-attic/status.json}"
 SPARK_ATTIC_MIB="${SPARK_ATTIC_MIB:-auto}"
 SPARK_ATTIC_MAX_MIB="${SPARK_ATTIC_MAX_MIB:-2044}"
+# Direct display KV carveout (upstream engine TF_CUDA_CARVEOUT, DRM source; no daemon):
+#   TF_CUDA_CARVEOUT=1        enables the carveout (0 or empty = off, default)
+#   TF_CUDA_CARVEOUT_MIB=N    whole 16 MiB steps up to 2032 (engine default when unset: 1792)
+#   TF_DRM_CARD=/dev/dri/cardN  optional; empty auto-detects each rank's nvidia DRM card from
+#                             /dev/dri/by-path at start, or a set card is used on both ranks.
+# start.sh passes each rank's card node (--device CARD:CARD:rw) and TF_DRM_CARD to the container, and
+# forwards TF_CUDA_CARVEOUT / TF_CUDA_CARVEOUT_MIB to both ranks. Mutually exclusive with spark-attic:
+# when TF_CUDA_CARVEOUT=1 the attic probe is skipped (SPARK_ATTIC=auto becomes 0); SPARK_ATTIC=1 with
+# TF_CUDA_CARVEOUT=1 is refused in start.sh.
+TF_CUDA_CARVEOUT="${TF_CUDA_CARVEOUT:-}"
+TF_CUDA_CARVEOUT_MIB="${TF_CUDA_CARVEOUT_MIB:-}"
+TF_DRM_CARD="${TF_DRM_CARD:-}"
+case "$TF_CUDA_CARVEOUT" in
+  1) CARVEOUT_MIB="${TF_CUDA_CARVEOUT_MIB:-1792}" ;;
+  ""|0) CARVEOUT_MIB=0 ;;
+  *) CARVEOUT_MIB="$TF_CUDA_CARVEOUT" ;; # let start.sh report the invalid value
+esac
+if (( CARVEOUT_MIB > 0 )) && [[ "$SPARK_ATTIC" == auto ]]; then SPARK_ATTIC=0; fi
+CARVEOUT_CARD="$TF_DRM_CARD"
+carveout_card() {
+  local p c drv
+  for p in /dev/dri/by-path/*-card; do
+    [[ -e "$p" ]] || continue
+    c=$(readlink -f "$p")
+    drv=$(readlink -f "/sys/class/drm/${c##*/}/device/driver" 2>/dev/null || true)
+    [[ "${drv##*/}" == nvidia ]] && { printf '%s\n' "$c"; return 0; }
+  done
+  printf '/dev/dri/card0\n'
+}
 FLOOR_GIB="${FLOOR_GIB:-3.5}"
 FLOOR_HARD_GIB="${FLOOR_HARD_GIB:-2.0}"
 SERVE_DIP_GIB="${SERVE_DIP_GIB:-2.0}"
@@ -603,6 +632,7 @@ dsv41_engine_env() {
   [[ "$PF_ROUTER_TC" != "1" ]] || _out+=("TF_DSV41_PF_ROUTER_TC=1")
   [[ -z "${ENGRAM_WKV_FP8:-${TF_DSV41_ENGRAM_WKV_FP8:-}}" ]] || _out+=("TF_DSV41_ENGRAM_WKV_FP8=${ENGRAM_WKV_FP8:-$TF_DSV41_ENGRAM_WKV_FP8}")
   [[ -z "${CUDA_FUSE_DEC:-${TF_DSV41_CUDA_FUSE_DEC:-}}" ]] || _out+=("TF_DSV41_CUDA_FUSE_DEC=${CUDA_FUSE_DEC:-$TF_DSV41_CUDA_FUSE_DEC}")
+  (( CARVEOUT_MIB == 0 )) || _out+=("TF_CUDA_CARVEOUT=1" "TF_CUDA_CARVEOUT_MIB=$CARVEOUT_MIB")
   [[ -z "${DEPTH:-}" ]] || _out+=("TF_DSV41_DEPTH=$DEPTH")
   [[ -z "${DRAFT_DEPTH:-}" ]] || _out+=("TF_DSV41_DRAFT_DEPTH=$DRAFT_DEPTH")
   [[ -z "$LOOKUP_MAX_ROWS" ]] || _out+=("TF_DSV41_MAX_ROWS=$LOOKUP_MAX_ROWS")
