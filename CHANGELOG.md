@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **SparkDash benchmark harness:** added `tools/sparkdash_bench.py`, a stdlib-only harness that reproduces the README's sparkDash decode and prefill cells (prose/code × temperature 0/0.7 × thinking off/on, `top_k=20`, concurrency 1-4, 5 reps per cell, 400-token outputs; prefill 4K-256K with sparkDash repeats, warmups and overhead calibration). It prints Markdown tables, writes `runs/sparkdash-bench.json` (optional `--markdown-out`), discovers the model from `/v1/models`, and waits for both Sparks' GPU temperatures to cool to `<=60 C` before every warmup/calibration/measured request (`--max-temp-c`, `--no-cooldown` to disable). Source protocol: `MiaAI-Lab/sparkDash` commit `1a728d0` (Apache-2.0/MIT); attribution is embedded in the tool.
+
 ## 2026-12-23 (v1.6.1)
 
 - **CUDA graph capture resilience & stream-isolation fix (PR [#314](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/314), `@hackenschere`):**

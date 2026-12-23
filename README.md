@@ -47,6 +47,15 @@ Measured on 2× NVIDIA DGX Spark (`spark5` + `spark6`, dual-rail 200 GbE RoCEv2,
 | **128K** | `131,090` | **2,656.0** | `49.60 s` |
 | **256K** | `262,164` | **2,327.9** | `112.86 s` |
 
+To reproduce the sparkDash cells above, run `python3 tools/sparkdash_bench.py` on the Spark head (stdlib only;
+source protocol: `MiaAI-Lab/sparkDash` commit `1a728d0`). It recreates sparkDash's decode cells (prose/code,
+temperature 0 / 0.7, thinking off/on, `top_k=20`, concurrency 1-4, 5 reps per cell, 400-token outputs) and
+prefill cells (4K-256K, sparkDash repeats/warmups/overhead calibration), prints markdown tables in the same
+shape, and waits for both Sparks to cool to <=60 C (`--max-temp-c`) before every warmup, calibration or
+measured request so results are not thermally limited. Use `--suite decode|prefill`, `--decode-cells`,
+`--prefill-sizes`, `--url` and `--model` to narrow a run; `--out` writes JSON (default
+`runs/sparkdash-bench.json`) and `--markdown-out` saves the markdown tables.
+
 ### Decode — Non-Greedy Prose (`T=1.0`, thinking on) & Additional Workloads
 
 | Benchmark | Result | Notes |
@@ -322,7 +331,7 @@ scripts/hang-capture.sh      two-node hang diagnostic bundle collector
 zig/Dockerfile               reproducible Zig 0.17.0 + CUDA sm_121 build
 zig/patches-upstream/        patches 0001-0135 applied onto ashhart/TensorFold @ 83b5b7f1
 tools/vision/                DeepSeek-V4.1 ViT+Aligner + PyAV video frame extraction sidecar
-tools/                       bench.py, validate.py, smoke.py, exact.py, needle.py
+tools/                       bench.py, sparkdash_bench.py, validate.py, smoke.py, exact.py, needle.py
 ```
 
 ---
