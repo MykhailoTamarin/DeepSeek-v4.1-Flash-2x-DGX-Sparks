@@ -23,29 +23,41 @@ Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two
 
 ## Performance
 
-Measured on 2× NVIDIA DGX Spark (`spark5` + `spark6`, dual-rail 200 GbE RoCEv2, `EXPERT_TOPP=0.85`, DSpark drafts on, strictly 100% unbiased sampling):
+Measured 2026-12-23 on 2× NVIDIA DGX Spark (`spark-6b20` head + `gx10-abdb` worker, dual-rail 200 GbE RoCEv2), recipe `.env` settings (`DRAFTS=1`, `PF_DENSE_FP8=1`, `PF_MOE_FP8=1`, `POOL_TOKENS=2097152`, `PARALLEL=4`, `EXPERT_TOPP=0.85`), both Sparks cooled to ≤60 °C before every warmup, calibration and measured request:
 
-### Decode — SparkDash Prose (`temp 1.0`, thinking on, `top_k 20`)
+### Decode — SparkDash protocol
 
-| Concurrency | Aggregate (tok/s) | Per-Stream (tok/s) | TTFT |
-| --- | ---: | ---: | ---: |
-| **×1** | **66.2** | **66.2** | `260 ms` |
-| **×2** | **93.3** | **48.3** | `435 ms` |
-| **×3** | **114.2** | **40.0** | `405 ms` |
-| **×4** | **129.6** | **35.6** | `668 ms` |
+Median of 5 repetitions per cell, 400-token outputs, `top_p=1`, streamed (`--decode-reps 5 --max-tokens 400 --top-k 20`):
 
-### Prefill — SparkDash (2K → 256K)
+| Decode, tok/s (aggregate, per stream, TTFT) | 1 stream | 2 streams | 3 streams | 4 streams |
+| --- | --- | --- | --- | --- |
+| Prose, temperature 0, thinking off, top_k 20 | 76.2 (TTFT 187 ms) | 119.4 total, 60.2 each (TTFT 416 ms) | 140.3 total, 48.4 each (TTFT 496 ms) | 151.5 total, 41.0 each (TTFT 693 ms) |
+| Prose, temperature 0.7, thinking on, top_k 20 | 60.8 (TTFT 260 ms) | 92.7 total, 46.6 each (TTFT 297 ms) | 109.3 total, 37.5 each (TTFT 372 ms) | 123.5 total, 32.4 each (TTFT 511 ms) |
+| Code, temperature 0, thinking off, top_k 20 | 123.5 (TTFT 249 ms) | 163.7 total, 85.4 each (TTFT 489 ms) | 161.1 total, 57.7 each (TTFT 485 ms) | 171.1 total, 47.9 each (TTFT 726 ms) |
+| Code, temperature 0.7, thinking on, top_k 20 | 71.3 (TTFT 206 ms) | 103.8 total, 54.7 each (TTFT 401 ms) | 116.4 total, 42.6 each (TTFT 515 ms) | 131.1 total, 35.1 each (TTFT 697 ms) |
+
+Draft acceptance and tokens per round (median across reps):
+
+| Cell | x1 accepted / tok/round | x2 | x3 | x4 |
+| --- | --- | --- | --- | --- |
+| Prose, T=0, thinking off | 0.65 / 2.54 | 0.68 / 2.62 | 0.71 / 2.53 | 0.69 / 2.46 |
+| Prose, T=0.7, thinking on | 0.63 / 2.19 | 0.73 / 2.08 | 0.78 / 1.92 | 0.77 / 1.89 |
+| Code, T=0, thinking off | 0.77 / 5.54 | 0.83 / 5.29 | 0.81 / 4.29 | 0.85 / 3.96 |
+| Code, T=0.7, thinking on | 0.68 / 2.68 | 0.76 / 2.73 | 0.76 / 2.40 | 0.80 / 2.35 |
+
+### Prefill — SparkDash (4K → 256K)
+
+SparkDash repeats per size (3 for ≤32K, 2 for ≤128K, 1 for 256K), 512 + 4096 warmups, 3×16-token overhead calibration (229 ms), TTFT overhead-corrected, fresh nonce per request (`cached=0`):
 
 | Context | Prompt Tokens | Prefill (tok/s) | TTFT |
 | --- | ---: | ---: | ---: |
-| **2K** | `2,069` | **2,985.4** | `931 ms` |
-| **4K** | `4,115` | **2,688.7** | `1.77 s` |
-| **8K** | `8,209` | **2,944.8** | `3.03 s` |
-| **16K** | `16,402` | **3,003.5** | `5.70 s` |
-| **32K** | `32,787` | **3,005.7** | `11.15 s` |
-| **64K** | `65,552` | **2,906.7** | `22.79 s` |
-| **128K** | `131,090` | **2,656.0** | `49.60 s` |
-| **256K** | `262,164` | **2,327.9** | `112.86 s` |
+| **4K** | `4,116` | **2,548.6** | `1.84 s` |
+| **8K** | `8,212` | **2,955.0** | `3.01 s` |
+| **16K** | `16,406` | **3,187.6** | `5.38 s` |
+| **32K** | `32,792` | **3,295.1** | `10.18 s` |
+| **64K** | `65,557` | **3,210.8** | `20.65 s` |
+| **128K** | `131,095` | **2,981.7** | `44.19 s` |
+| **256K** | `262,165` | **2,586.2** | `101.60 s` |
 
 To reproduce the sparkDash cells above, run `python3 tools/sparkdash_bench.py` on the Spark head (stdlib only;
 source protocol: `MiaAI-Lab/sparkDash` commit `1a728d0`). It recreates sparkDash's decode cells (prose/code,
@@ -55,17 +67,6 @@ shape, and waits for both Sparks to cool to <=60 C (`--max-temp-c`) before every
 measured request so results are not thermally limited. Use `--suite decode|prefill`, `--decode-cells`,
 `--prefill-sizes`, `--url` and `--model` to narrow a run; `--out` writes JSON (default
 `runs/sparkdash-bench.json`) and `--markdown-out` saves the markdown tables.
-
-### Decode — Non-Greedy Prose (`T=1.0`, thinking on) & Additional Workloads
-
-| Benchmark | Result | Notes |
-| --- | ---: | --- |
-| **Prose `T=1.0` (`top_k=20`, C=1..4)** | **66.2 / 93.3 / 114.2 / 129.6 tok/s** | `66.2 / 48.3 / 40.0 / 35.6 tok/s` per stream (thinking on) |
-| **Code `T=1.0 / T=0.7` (`top_p=0.95`, C=1)** | **86–93 tok/s** | up to **99.0 tok/s** peak |
-| **OpenAI `prediction` Copy-Drafting (`T=0`, C=1)** | **196.4 tok/s** | **2.07×** speedup vs `95.0 tok/s` off (0 diffs; `COPY_DRAFTER=1`, `COPY_FIRST=1`, `PREDICTION=1`) |
-| **`tools/bench.py` Decode C=1 / Multi C=4 (`T=0`)** | **55.9 / 119.3 tok/s** | **124.7 tok/s** peak C=4 |
-| **Structured `T=0` (C=1)** | **131.6 tok/s** | exact greedy SHA parity |
-| **Needle-in-a-Haystack (8K / 32K / 128K)** | **3/3 PASS** | `2,621–2,745 tok/s` prefill |
 
 ---
 
