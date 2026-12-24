@@ -46,6 +46,8 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # ENGRAM_X8=1                    # Engram matrices also in 8 bits, every value exact, for windows of 2-16 rows (default 0; same bits, checked at every start; ~157 MB/rank)
 # PREFETCH_LATE=1                # ask for the next piece's Engram rows behind the running piece's launches: a prompt is read faster beside a reply being written (default 0; same bits)
 # GM_AHEAD=1                     # the expert kernels that read a prompt fetch their weights into L2 ahead of use (default 0; same bits)
+# PREPARED_READERS=4             # threads that read one prepared file, straight from the drive (1, 2, 4, 8, 16; default 1: through the page cache)
+# ADMIT_READERS=16               # threads that check every quantized group's codebook mark at a start (1, 2, 4, 8, 16; default 1)
 
 # Optional prompt segment size in rows. Leave unset for the engine default.
 # Use multiples of 16 from 32 to 2048 (4096 only with PF_4K=1).
