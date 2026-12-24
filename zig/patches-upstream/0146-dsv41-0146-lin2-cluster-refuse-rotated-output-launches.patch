@@ -1,7 +1,7 @@
 From f5f62243b5ffd838898899a9630572c85873d14c Mon Sep 17 00:00:00 2001
 From: Maciej Kowalik <33423060+koniaik@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 20:16:57 +0100
-Subject: [PATCH] fix(engine): patch 0137 keep rotated dense3 launches off the
+Subject: [PATCH] fix(engine): patch 0146 keep rotated dense3 launches off the
  LIN2 cluster path
 
 clusterSplits returns null when any segment of a dense3 split-K launch carries the fused output
