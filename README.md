@@ -23,7 +23,7 @@ Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two
 
 ## Performance
 
-Measured 2026-12-23 on 2× NVIDIA DGX Spark (`spark-6b20` head + `gx10-abdb` worker, dual-rail 200 GbE RoCEv2), recipe `.env` settings (`DRAFTS=1`, `PF_DENSE_FP8=1`, `PF_MOE_FP8=1`, `POOL_TOKENS=2097152`, `PARALLEL=4`, `EXPERT_TOPP=0.85`), both Sparks cooled to ≤60 °C before every warmup, calibration and measured request:
+Measured 2026-12-24 on 2× NVIDIA DGX Spark (`spark-6b20` head + `gx10-abdb` worker, dual-rail 200 GbE RoCEv2), GPU clocks locked (`nvidia-smi -lgc 0,2200`; 2,190/2,184 MHz observed), both Sparks cooled to ≤60 °C before every warmup, calibration and measured request (peak 75 °C/68 °C reached mid-request, no cooldown wait exceeded 11.3 s). Build: `tensorfold-dsv41:dsv41-mul1-tp2-c55ba14f8a1f` (engine `ashhart/TensorFold` `83b5b7f1`, patches `0001`–`0146`), kit `0061c2f`. Settings: `DRAFTS=1`, `PF_DENSE_FP8=1`, `PF_MOE_FP8=1`, `PF_MOE_BF16_Y=1`, `PF_ROUTER_TC=1`, **exact 8-bit Engram `wkv` (`ENGRAM_X8=1`, `ENGRAM_WKV_FP8=0` — every value exact, not the lossy FP8 path)**, `PREFETCH_LATE=1`, `GM_AHEAD=1`, `PREPARED_READERS=4`, `ADMIT_READERS=16`, `SESSION_REWIND=1`, `STREAM_SEARCH=1`, `POOL_TOKENS=2097152`, `PARALLEL=4`, `EXPERT_TOPP=0.85`:
 
 ### Decode — SparkDash protocol
 
@@ -31,33 +31,33 @@ Median of 5 repetitions per cell, 400-token outputs, `top_p=1`, streamed (`--dec
 
 | Decode, tok/s (aggregate, per stream, TTFT) | 1 stream | 2 streams | 3 streams | 4 streams |
 | --- | --- | --- | --- | --- |
-| Prose, temperature 0, thinking off, top_k 20 | 76.2 (TTFT 187 ms) | 119.4 total, 60.2 each (TTFT 416 ms) | 140.3 total, 48.4 each (TTFT 496 ms) | 151.5 total, 41.0 each (TTFT 693 ms) |
-| Prose, temperature 0.7, thinking on, top_k 20 | 60.8 (TTFT 260 ms) | 92.7 total, 46.6 each (TTFT 297 ms) | 109.3 total, 37.5 each (TTFT 372 ms) | 123.5 total, 32.4 each (TTFT 511 ms) |
-| Code, temperature 0, thinking off, top_k 20 | 123.5 (TTFT 249 ms) | 163.7 total, 85.4 each (TTFT 489 ms) | 161.1 total, 57.7 each (TTFT 485 ms) | 171.1 total, 47.9 each (TTFT 726 ms) |
-| Code, temperature 0.7, thinking on, top_k 20 | 71.3 (TTFT 206 ms) | 103.8 total, 54.7 each (TTFT 401 ms) | 116.4 total, 42.6 each (TTFT 515 ms) | 131.1 total, 35.1 each (TTFT 697 ms) |
+| Prose, temperature 0, thinking off, top_k 20 | 74.1 (TTFT 187 ms) | 118.6 total, 60.2 each (TTFT 417 ms) | 138.3 total, 48.3 each (TTFT 497 ms) | 150.4 total, 39.8 each (TTFT 693 ms) |
+| Prose, temperature 0.7, thinking on, top_k 20 | 60.1 (TTFT 260 ms) | 90.3 total, 45.9 each (TTFT 297 ms) | 109.6 total, 36.8 each (TTFT 444 ms) | 125.4 total, 33.0 each (TTFT 507 ms) |
+| Code, temperature 0, thinking off, top_k 20 | 123.4 (TTFT 247 ms) | 162.1 total, 83.2 each (TTFT 487 ms) | 164.6 total, 57.6 each (TTFT 521 ms) | 169.8 total, 46.5 each (TTFT 745 ms) |
+| Code, temperature 0.7, thinking on, top_k 20 | 66.4 (TTFT 202 ms) | 101.2 total, 53.8 each (TTFT 397 ms) | 122.5 total, 43.1 each (TTFT 609 ms) | 125.7 total, 35.3 each (TTFT 691 ms) |
 
 Draft acceptance and tokens per round (median across reps):
 
 | Cell | x1 accepted / tok/round | x2 | x3 | x4 |
 | --- | --- | --- | --- | --- |
-| Prose, T=0, thinking off | 0.65 / 2.54 | 0.68 / 2.62 | 0.71 / 2.53 | 0.69 / 2.46 |
-| Prose, T=0.7, thinking on | 0.63 / 2.19 | 0.73 / 2.08 | 0.78 / 1.92 | 0.77 / 1.89 |
-| Code, T=0, thinking off | 0.77 / 5.54 | 0.83 / 5.29 | 0.81 / 4.29 | 0.85 / 3.96 |
-| Code, T=0.7, thinking on | 0.68 / 2.68 | 0.76 / 2.73 | 0.76 / 2.40 | 0.80 / 2.35 |
+| Prose, T=0, thinking off | 0.64 / 2.48 | 0.68 / 2.71 | 0.71 / 2.60 | 0.67 / 2.46 |
+| Prose, T=0.7, thinking on | 0.61 / 2.18 | 0.71 / 2.04 | 0.74 / 1.83 | 0.77 / 1.87 |
+| Code, T=0, thinking off | 0.79 / 5.47 | 0.80 / 5.18 | 0.80 / 4.21 | 0.81 / 3.87 |
+| Code, T=0.7, thinking on | 0.67 / 2.51 | 0.78 / 2.75 | 0.81 / 2.49 | 0.81 / 2.29 |
 
 ### Prefill — SparkDash (4K → 256K)
 
-SparkDash repeats per size (3 for ≤32K, 2 for ≤128K, 1 for 256K), 512 + 4096 warmups, 3×16-token overhead calibration (229 ms), TTFT overhead-corrected, fresh nonce per request (`cached=0`):
+SparkDash repeats per size (3 for ≤32K, 2 for ≤128K, 1 for 256K), 512 + 4096 warmups, 3×16-token overhead calibration (225 ms), TTFT overhead-corrected, fresh nonce per request (`cached=0` on all 27 samples):
 
 | Context | Prompt Tokens | Prefill (tok/s) | TTFT |
 | --- | ---: | ---: | ---: |
-| **4K** | `4,116` | **2,548.6** | `1.84 s` |
-| **8K** | `8,212` | **2,955.0** | `3.01 s` |
-| **16K** | `16,406` | **3,187.6** | `5.38 s` |
-| **32K** | `32,792` | **3,295.1** | `10.18 s` |
-| **64K** | `65,557` | **3,210.8** | `20.65 s` |
-| **128K** | `131,095` | **2,981.7** | `44.19 s` |
-| **256K** | `262,165` | **2,586.2** | `101.60 s` |
+| **4K** | `4,117` | **3,357.8** | `1.45 s` |
+| **8K** | `8,212` | **3,482.8** | `2.58 s` |
+| **16K** | `16,403` | **3,555.5** | `4.84 s` |
+| **32K** | `32,787` | **3,553.6** | `9.45 s` |
+| **64K** | `65,558` | **3,519.3** | `18.85 s` |
+| **128K** | `131,091` | **3,420.0** | `38.56 s` |
+| **256K** | `262,168` | **3,245.0** | `81.02 s` |
 
 To reproduce the sparkDash cells above, run `python3 tools/sparkdash_bench.py` on the Spark head (stdlib only;
 source protocol: `MiaAI-Lab/sparkDash` commit `1a728d0`). It recreates sparkDash's decode cells (prose/code,
