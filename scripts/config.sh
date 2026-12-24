@@ -129,6 +129,8 @@ IMAGES_MODE="${IMAGES_MODE:-native}"
 GRAMMAR="${GRAMMAR:-1}"
 # 0 (default): keep tool_choice="auto" unconstrained; 1: pass TENSORFOLD_TOOL_GRAMMAR=1 for auto tool grammar enforcement
 TOOL_GRAMMAR="${TOOL_GRAMMAR:-${TENSORFOLD_TOOL_GRAMMAR:-0}}"
+# 0 (default): keep unoffered DSML tool invokes as text; 1: pass TENSORFOLD_TOOL_NAME_ALIAS=1 to map unique <prefix>_<name> or synonym matches whose schema fits (#297)
+TOOL_NAME_ALIAS="${TOOL_NAME_ALIAS:-${TENSORFOLD_TOOL_NAME_ALIAS:-0}}"
 SESSIONS="${SESSIONS:-1}"
 SESSION_SLOTS="${SESSION_SLOTS:-1}"
 # Optional limit on idle session state in the KV pool (GiB; unset = unlimited, 0 = none idle).
@@ -136,6 +138,9 @@ SESSION_RESIDENT_GIB="${SESSION_RESIDENT_GIB:-${TF_DSV41_SESSION_RESIDENT_GIB:-}
 SESSION_RAM_MIB="${SESSION_RAM_MIB:-256}"
 # 0090: extra prompt snapshots at the system block and a rewind point (0 = off, 1 = on)
 SESSION_MARKS="${SESSION_MARKS:-0}"
+# 0138: a prompt that changed in the middle (edited, shortened or forked chat) resumes at the page where it parts from a
+# saved state, after 2,672 rows of encoder work; 0 = such a prompt is read from an older state or from the start
+SESSION_REWIND="${SESSION_REWIND:-1}"
 # NVMe session persistence tier (1: write/resume under /sessions on both Sparks; 0: RAM-only sessions, no disk writes)
 SESSION_DISK="${SESSION_DISK:-1}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
@@ -262,6 +267,9 @@ ENGINE_NCCL_TRIM="${ENGINE_NCCL_TRIM:-1}"
 ARENA="${ARENA:-${TF_DSV41_ARENA:-pack}}"
 EX_STACKS="${EX_STACKS:-${TF_DSV41_EX_STACKS:-1}}"
 STREAM_LAZY="${STREAM_LAZY:-${TF_DSV41_STREAM_LAZY:-1}}"
+# STREAM_SEARCH=1: long prompts use tools/stream_search/stream_search.cu for the context search instead of the compiled Triton kernel
+# (same keys and scores in every list). prepare.sh compares both on this GPU first; 0 keeps the Triton kernel. Changing it needs prepare.sh.
+STREAM_SEARCH="${STREAM_SEARCH:-1}"
 VISION_EMBED_CACHE_MIB="${VISION_EMBED_CACHE_MIB:-0}"
 VISION_ADAPTIVE_TOKENS="${VISION_ADAPTIVE_TOKENS:-0}"
 _VISION_IDLE_UNLOAD_EXPLICIT=0
@@ -481,10 +489,12 @@ dsv41_engine_env() {
     "TF_DSV41_BIAS_VL=1"
     "TF_DSV41_GRAMMAR=$GRAMMAR"
     "TENSORFOLD_TOOL_GRAMMAR=$TOOL_GRAMMAR"
+    "TENSORFOLD_TOOL_NAME_ALIAS=$TOOL_NAME_ALIAS"
     "TF_DSV41_SESSIONS=$SESSIONS"
     "TF_DSV41_SESSION_SLOTS=$SESSION_SLOTS"
     "TF_DSV41_SESSION_RAM_MIB=$SESSION_RAM_MIB"
     "TF_DSV41_SESSION_MARKS=$SESSION_MARKS"
+    "TF_DSV41_SESSION_REWIND=$SESSION_REWIND"
     "TF_DSV41_PREFILL_PIECES=$PREFILL_PIECES"
     "TF_DSV41_PREFILL_DECODE_ROWS=$PREFILL_DECODE_ROWS"
     "TF_SSE_PACE=$SSE_PACE"
@@ -631,6 +641,11 @@ dsv41_engine_env() {
   [[ "$PF_MOE_BF16_Y" != "1" ]] || _out+=("TF_DSV41_PF_MOE_BF16_Y=1")
   [[ "$PF_ROUTER_TC" != "1" ]] || _out+=("TF_DSV41_PF_ROUTER_TC=1")
   [[ -z "${ENGRAM_WKV_FP8:-${TF_DSV41_ENGRAM_WKV_FP8:-}}" ]] || _out+=("TF_DSV41_ENGRAM_WKV_FP8=${ENGRAM_WKV_FP8:-$TF_DSV41_ENGRAM_WKV_FP8}")
+  [[ -z "${ENGRAM_X8:-${TF_DSV41_ENGRAM_X8:-}}" ]] || _out+=("TF_DSV41_ENGRAM_X8=${ENGRAM_X8:-$TF_DSV41_ENGRAM_X8}")
+  [[ -z "${PREFETCH_LATE:-${TF_DSV41_PREFETCH_LATE:-}}" ]] || _out+=("TF_DSV41_PREFETCH_LATE=${PREFETCH_LATE:-$TF_DSV41_PREFETCH_LATE}")
+  [[ -z "${GM_AHEAD:-${TF_DSV41_GM_AHEAD:-}}" ]] || _out+=("TF_DSV41_GM_AHEAD=${GM_AHEAD:-$TF_DSV41_GM_AHEAD}")
+  [[ -z "${PREPARED_READERS:-${TF_DSV41_PREPARED_READERS:-}}" ]] || _out+=("TF_DSV41_PREPARED_READERS=${PREPARED_READERS:-$TF_DSV41_PREPARED_READERS}")
+  [[ -z "${ADMIT_READERS:-${TF_DSV41_ADMIT_READERS:-}}" ]] || _out+=("TF_DSV41_ADMIT_READERS=${ADMIT_READERS:-$TF_DSV41_ADMIT_READERS}")
   [[ -z "${CUDA_FUSE_DEC:-${TF_DSV41_CUDA_FUSE_DEC:-}}" ]] || _out+=("TF_DSV41_CUDA_FUSE_DEC=${CUDA_FUSE_DEC:-$TF_DSV41_CUDA_FUSE_DEC}")
   (( CARVEOUT_MIB == 0 )) || _out+=("TF_CUDA_CARVEOUT=1" "TF_CUDA_CARVEOUT_MIB=$CARVEOUT_MIB")
   [[ -z "${DEPTH:-}" ]] || _out+=("TF_DSV41_DEPTH=$DEPTH")
@@ -721,6 +736,7 @@ model_fingerprint() {
 }
 
 PREPARED_MARKER="$STATE_DIR/prepared"
+STREAM_SEARCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/tools/stream_search"
 prepared_state() {
   # A later substitution in the array would mask a failed checkpoint read.
   local fingerprint
@@ -740,6 +756,8 @@ prepared_state() {
      "parallel=$PARALLEL"
      "drafts=$DRAFTS"
      "w=$(worker_host 1)")
+  # The kernel source is part of the assets: a new version has to be compared and swapped in again.
+  [[ "$STREAM_SEARCH" != 1 ]] || f+=("stream_search=$(sha256sum "$STREAM_SEARCH_DIR/stream_search.cu" 2>/dev/null | cut -c1-12)")
   # Segment size changes AOT ring variants. Keep the stock marker byte-for-byte.
   if [[ "$PF_4K" == 1 ]]; then
     f+=("prefill_rows=4096")

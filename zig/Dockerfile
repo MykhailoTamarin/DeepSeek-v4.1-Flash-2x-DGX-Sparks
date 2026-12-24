@@ -17,6 +17,11 @@ ARG JPEG_TURBO_VERSION=3.1.4.1
 ARG JPEG_TURBO_SHA256=ecae8008e2cc9ade2f2c1bb9d5e6d4fb73e7c433866a056bd82980741571a022
 ARG WEBP_VERSION=1.6.0
 ARG WEBP_SHA256=e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564
+# Parallelism for the native builds. Lower it (e.g. --build-arg BUILD_JOBS=1) when
+# building on a host that is also serving the lane, so the compiler cannot starve
+# the inference host's memory (the recipe's memguard kills the lane if MemAvailable
+# approaches its floor).
+ARG BUILD_JOBS=4
 WORKDIR /codecs
 RUN <<'EOF'
     set -eu
@@ -26,7 +31,7 @@ RUN <<'EOF'
     tar -xzf jpeg.tar.gz
     cmake -S "libjpeg-turbo-${JPEG_TURBO_VERSION}" -B jpeg-build -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_INSTALL_PREFIX=/codecs/jpeg-turbo -DCMAKE_INSTALL_LIBDIR=lib -DENABLE_STATIC=OFF
-    cmake --build jpeg-build -j4 --target install
+    cmake --build jpeg-build -j"${BUILD_JOBS}" --target install
 
     curl -fsSL -o webp.tar.gz "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-${WEBP_VERSION}.tar.gz"
     echo "${WEBP_SHA256}  webp.tar.gz" | sha256sum -c -
@@ -35,7 +40,7 @@ RUN <<'EOF'
       -DCMAKE_INSTALL_PREFIX=/codecs/webp -DCMAKE_INSTALL_LIBDIR=lib -DWEBP_BUILD_ANIM_UTILS=OFF \
       -DWEBP_BUILD_CWEBP=OFF -DWEBP_BUILD_DWEBP=OFF -DWEBP_BUILD_GIF2WEBP=OFF -DWEBP_BUILD_IMG2WEBP=OFF \
       -DWEBP_BUILD_VWEBP=OFF -DWEBP_BUILD_WEBPINFO=OFF -DWEBP_BUILD_WEBPMUX=OFF -DWEBP_BUILD_EXTRAS=OFF
-    cmake --build webp-build -j4 --target install
+    cmake --build webp-build -j"${BUILD_JOBS}" --target install
     cp -P /codecs/jpeg-turbo/lib/libturbojpeg.so.0* /codecs/webp/lib/libwebpdecoder.so.3* /opt/tensorfold/lib/
 EOF
 
@@ -101,6 +106,7 @@ EOF
 
 # Keep both Zig caches outside the image and serialize writers on a shared builder.
 ARG SM=121
+ARG BUILD_JOBS=4
 RUN --mount=type=cache,id=dsv41-global-${ZIG_VERSION}-sm${SM},target=/root/.cache/zig,sharing=locked \
     --mount=type=cache,id=dsv41-local-${ZIG_VERSION}-sm${SM},target=/tensorfold/.zig-cache,sharing=locked <<'EOF'
     set -eu
@@ -110,13 +116,13 @@ RUN --mount=type=cache,id=dsv41-global-${ZIG_VERSION}-sm${SM},target=/root/.cach
     /opt/zig/zig build dsv41-serve \
         -Dnvcc=/usr/local/cuda/bin/nvcc -Ddsv41-nvcc=/usr/local/cuda/bin/nvcc \
         -Dtp-fatbin=/opt/tensorfold/share/tp_mailbox.fatbin "-Dsm=${SM}" \
-        -Doptimize=ReleaseFast --prefix /opt/tensorfold -j4
+        -Doptimize=ReleaseFast --prefix /opt/tensorfold -j"${BUILD_JOBS}"
     /opt/zig/zig build dsv41-assets dsv41-engram-pack \
-        -Doptimize=ReleaseFast --prefix /opt/tensorfold -j4
+        -Doptimize=ReleaseFast --prefix /opt/tensorfold -j"${BUILD_JOBS}"
     for tool in tensorfold-dsv41 tf-dsv41 tf-dsv41-token-map tf-dsv41-assets tf-dsv41-engram-pack; do
         test -x "/opt/tensorfold/bin/$tool"
     done
-    /opt/zig/zig build grammar -Dxgrammar=/deps/xgrammar -Doptimize=ReleaseFast --prefix /grammar -j4
+    /opt/zig/zig build grammar -Dxgrammar=/deps/xgrammar -Doptimize=ReleaseFast --prefix /grammar -j"${BUILD_JOBS}"
     cp /grammar/native/lib/libtfgrammar.so /opt/tensorfold/lib/
     for f in LICENSE NOTICE THIRD_PARTY_NOTICES.md LICENSES; do
         if [ -e "$f" ]; then cp -a "$f" /opt/tensorfold/share/doc/tensorfold/; fi

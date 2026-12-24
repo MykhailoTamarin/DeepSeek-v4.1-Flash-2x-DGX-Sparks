@@ -60,6 +60,7 @@ if [[ $REBUILD -eq 1 || "$built" != "$hash" ]]; then
     --build-arg ZIG_VERSION="$ZIG_VERSION" \
     --build-arg ZIG_SHA256="$ZIG_SHA256" \
     --build-arg ZIG_MIRRORS="$ZIG_MIRRORS" \
+    --build-arg BUILD_JOBS="${BUILD_JOBS:-4}" \
     --build-arg IMAGE_HASH="$hash" \
     "$ctx"
   rm -rf -- "$ctx"; trap - EXIT
