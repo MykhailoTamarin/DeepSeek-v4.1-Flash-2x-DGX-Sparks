@@ -120,6 +120,25 @@ counts exact mappings by group and how often every slot names the first card's c
 all checks passed, 1 means at least one answer failed, and 2 signals a request error. An incorrect order
 does not identify which part of the vision path caused it.
 
+### Run at boot (systemd user unit)
+
+`systemd/dsv41-tensorfold.service` is an optional systemd **user** unit that starts and supervises the pair through `systemd/supervise.sh`. The wrapper waits up to 10 minutes for Docker on both Sparks after a cold boot, and adopts a pair that is already running instead of stopping it.
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp systemd/dsv41-tensorfold.service ~/.config/systemd/user/
+# edit WorkingDirectory in ~/.config/systemd/user/dsv41-tensorfold.service to the absolute path of this checkout
+loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable --now dsv41-tensorfold.service
+```
+
+The user needs to run `docker` without `sudo` and reach the worker over SSH with keys (`ssh -o BatchMode=yes "$WORKER" docker info`). Run `scripts/prepare.sh` and one normal `./start.sh` boot first: the unit starts with `PREPARE=0` and expects the Docker image and prepared images to exist.
+
+- Stop with `systemctl --user stop dsv41-tensorfold` (the unit's `ExecStop` runs `./stop.sh`); restart both ranks with `systemctl --user restart dsv41-tensorfold`.
+- Exit codes pass through `supervise.sh`: `0` (graceful `./stop.sh`) leaves the unit stopped; non-zero (for example `137` from `memguard`, or `75` from a broken RoCE pair) restarts both ranks after `RestartSec=60s`.
+- From power-on to an answering API: about 80–105 s on a warm cache, about 380 s on the first start after an image rebuild.
+
 ---
 
 ## Updating to v1.5.2 (Memory Reclaim Defaults)
@@ -315,6 +334,7 @@ Example:
 
   For streaming, `send` returns decoded data chunks without `[DONE]` and must raise on transport failure. The helper buffers one turn before display and returns a list of chunks. It removes visible content from the first DSML marker onward, including literal examples. Leave it off when discussing DSML itself. The optional retry costs one extra generation and only runs when there is no native call or preceding non-whitespace text. It keeps `tool_choice` unchanged. See [offline tests](tools/test_dsml_guard.py) for both response formats.
 
+- **The systemd user unit does not start at boot** — user units start at boot only when lingering is enabled for that user: `loginctl enable-linger "$USER"` (check with `loginctl show-user "$USER" -p Linger`). Without linger the unit is enabled but starts only when the user logs in. Also check that `WorkingDirectory` in `~/.config/systemd/user/dsv41-tensorfold.service` is the absolute checkout path, that the user is in the `docker` group, and that `scripts/local.sh` sets `WORKER`.
 - **`prepare.sh`: `MODEL_DIR does not exist`** — the EXL3 checkpoint is not downloaded by `prepare.sh`. Fetch it with the `hf download` line in [Quick Start](#quick-start) (or point `MODEL_DIR` at where it already is), then re-run `./scripts/prepare.sh`; finished steps are skipped.
 - **Engram download: `PermissionError` under `~/.cache/huggingface/hub/.locks`** — an earlier container wrote that cache as root. Set `HF_CACHE` in `scripts/local.sh` to a directory you own (for example `HF_CACHE=$HOME/.cache/dsv41-hf`) and re-run `./scripts/prepare.sh`.
 - **Repeated sentence markers in replies** ([#173](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/173), [#210](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/210)) — on an isolated server, run `python3 -I tools/concurrent_check.py --streams 4 --reps 2` (or with `--distinct`, `--stream`, `--tool --thinking --tokens 512`). Validates tool calls locally without executing them.
@@ -337,6 +357,7 @@ scripts/memguard.sh          OOM memory watchdog on both Sparks
 scripts/fleet-doctor.py      2-Spark live health, RoCE, thermal, and image/env parity check
 scripts/weights-integrity.py fast/full SHA-256 manifest generator and verifier across both Sparks
 scripts/hang-capture.sh      two-node hang diagnostic bundle collector
+systemd/                     optional systemd user unit + supervise.sh boot wrapper
 zig/Dockerfile               reproducible Zig 0.17.0 + CUDA sm_121 build
 zig/patches-upstream/        patches 0001-0138 applied onto ashhart/TensorFold @ 83b5b7f1
 tools/vision/                DeepSeek-V4.1 ViT+Aligner + PyAV video frame extraction sidecar
