@@ -22,7 +22,7 @@ What is asked for is taken before the piece runs, since its commit moves the slo
  10 files changed, 144 insertions(+), 23 deletions(-)
 
 diff --git a/docs/environment-names.md b/docs/environment-names.md
-index 97d6966d56..1fe4031198 100644
+index 97d6966d..1fe40311 100644
 --- a/docs/environment-names.md
 +++ b/docs/environment-names.md
 @@ -513,6 +513,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
@@ -34,7 +34,7 @@ index 97d6966d56..1fe4031198 100644
  | `TF_DSV41_PREFILL_ADAPT` | tool, test | other |
  | `TF_DSV41_PREFILL_ADAPT_GIB` | tool, test | other |
 diff --git a/docs/environment.md b/docs/environment.md
-index 1a5e3aa8cb..e08c382015 100644
+index 1a5e3aa8..e08c3820 100644
 --- a/docs/environment.md
 +++ b/docs/environment.md
 @@ -643,6 +643,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
@@ -46,7 +46,7 @@ index 1a5e3aa8cb..e08c382015 100644
  | `TF_DSV41_PF_TBO` | 0 or 1 |
  | `TF_DSV41_INDEX_BOUND` | 0 or 1 |
 diff --git a/zig/src/families/deepseek_v41/engram_rows_test.zig b/zig/src/families/deepseek_v41/engram_rows_test.zig
-index 8d9081f44d..334778f768 100644
+index 8d9081f4..334778f7 100644
 --- a/zig/src/families/deepseek_v41/engram_rows_test.zig
 +++ b/zig/src/families/deepseek_v41/engram_rows_test.zig
 @@ -266,6 +266,58 @@ test "engram rows: a prompt segment ahead on two tables survives the segment's l
@@ -109,20 +109,20 @@ index 8d9081f44d..334778f768 100644
      const a = testing.allocator;
      const io = testing.io;
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index 4182666e8d..0e60e03fe6 100644
+index 0e60e03f..a6823f98 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
          try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
          counts[@backingInt(group(r))] += 1;
      };
--    try t.expectEqual([4]usize{ 132, 75, 45, 55 }, counts);
-+    try t.expectEqual([4]usize{ 133, 75, 45, 55 }, counts);
+-    try t.expectEqual([4]usize{ 133, 75, 45, 55 }, counts);
++    try t.expectEqual([4]usize{ 134, 75, 45, 55 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  
 diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
-index f7fd1df46b..b3f2b2da74 100644
+index ad075fdf..a6100f1d 100644
 --- a/zig/src/families/deepseek_v41/forward_prefill.zig
 +++ b/zig/src/families/deepseek_v41/forward_prefill.zig
 @@ -39,6 +39,8 @@ pub const State = struct {
@@ -211,18 +211,9 @@ index f7fd1df46b..b3f2b2da74 100644
 +    h.prefetch(f.gpa, src, x.ids, x.before[0..x.len], f.comm.rank(), f.comm.world());
  }
  
- /// One segment at the slot's position, run eagerly, then committed.
-@@ -506,7 +524,7 @@ const stashCopy = pf_glue.stashCopy;
- const commit = pf_finish.commit;
- const commitAt = pf_finish.commitAt;
- const commitRoles = pf_finish.commitRoles;
--const tailOf = pf_finish.tailOf;
-+pub const tailOf = pf_finish.tailOf;
- const ready = pf_glue.ready;
- const grow = pf_glue.grow;
- const copy = pf_glue.copy;
+ /// The rows before a resume point through the encoder once more, for the state a snapshot there would hold: the window
 diff --git a/zig/src/families/deepseek_v41/pftbo_test.zig b/zig/src/families/deepseek_v41/pftbo_test.zig
-index 8e74308a68..c1bca7e08d 100644
+index 8e74308a..c1bca7e0 100644
 --- a/zig/src/families/deepseek_v41/pftbo_test.zig
 +++ b/zig/src/families/deepseek_v41/pftbo_test.zig
 @@ -8,6 +8,7 @@ const branches = @import("branches.zig");
@@ -274,7 +265,7 @@ index 8e74308a68..c1bca7e08d 100644
      var w: block.Widths = .{};
      try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
 diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
-index 2ad4634129..13987b8a04 100644
+index 2ad46341..13987b8a 100644
 --- a/zig/src/families/deepseek_v41/serve_knobs.zig
 +++ b/zig/src/families/deepseek_v41/serve_knobs.zig
 @@ -110,6 +110,11 @@ pub fn prefetchAhead(get: Get) !bool {
@@ -290,7 +281,7 @@ index 2ad4634129..13987b8a04 100644
  pub fn kvNormStore(get: Get) !bool {
      return @import("sys").environment.value(bool, "TF_DSV41_KV_NORM_STORE", get("TF_DSV41_KV_NORM_STORE"), false);
 diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
-index ba49c22676..4bc56dc9a7 100644
+index ba49c226..4bc56dc9 100644
 --- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
 +++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
 @@ -20,6 +20,7 @@ const pfOverlapSite = pk.pfOverlapSite;
@@ -321,7 +312,7 @@ index ba49c22676..4bc56dc9a7 100644
 +    log.info("serve knobs: pf_dense {s}, prefill rows {d}{s}, index budget {d} MiB, R1 {s}, prefetch ahead {s}, x3gm v2 {t}, prefill {t}, mhc pfdec {d}", .{ if (f.opts.pfd != null) "fused" else "off", if (big) pf4k_rows else @as(u32, @intCast(f.opts.prefill_rows)), if (big) " (4K: one x3gm block a segment, in the prefill's own workspace)" else "", f.opts.index_budget >> 20, if (f.opts.r1) "on" else "off", if (pf.state(f).late) "on, behind the launches" else if (pf.state(f).ahead) "on" else "off", f.opts.gm_v2, pf.state(f).mode, f.opts.mhc_pf_rows });
  }
 diff --git a/zig/src/families/deepseek_v41/serve_knobs_test.zig b/zig/src/families/deepseek_v41/serve_knobs_test.zig
-index 26541c9104..0731d376e7 100644
+index 26541c91..0731d376 100644
 --- a/zig/src/families/deepseek_v41/serve_knobs_test.zig
 +++ b/zig/src/families/deepseek_v41/serve_knobs_test.zig
 @@ -77,12 +77,15 @@ test "serve knob readers: PF_DENSE modes, prefill rows, prefetch ahead, prefill
@@ -343,7 +334,7 @@ index 26541c9104..0731d376e7 100644
      Fake.pairs = &.{ .{ "TF_DSV41_PF_DENSE", "fused" }, .{ "TF_DSV41_PF_DENSE_CFG", "3,16" } };
      const p = (try pk.pfDense(aa, testing.io, &Fake.get)).?;
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
-index cc6cb6424e..b70d0497e0 100644
+index 3e622844..f5e2cf77 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig
 +++ b/zig/src/platform/environment_dsv41_rules.zig
 @@ -95,6 +95,7 @@ pub const rules = [_]Rule{

@@ -25,7 +25,7 @@ marks in a real checkpoint folder of three shards, all good and with one wrong. 
  create mode 100644 zig/src/families/deepseek_v41/admit_marks.zig
 
 diff --git a/docs/environment-names.md b/docs/environment-names.md
-index cdbb90a7ce..e02a6a6f0c 100644
+index aad1d1d3..e098ae74 100644
 --- a/docs/environment-names.md
 +++ b/docs/environment-names.md
 @@ -344,6 +344,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
@@ -37,10 +37,10 @@ index cdbb90a7ce..e02a6a6f0c 100644
  | `TF_DSV41_AOT_TRACE` | tool, test | writes |
  | `TF_DSV41_ARENA` | tool, test | other |
 diff --git a/docs/environment.md b/docs/environment.md
-index b9a170a5a7..a895481341 100644
+index 40b6ca57..10f3f204 100644
 --- a/docs/environment.md
 +++ b/docs/environment.md
-@@ -625,6 +625,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+@@ -626,6 +626,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
  | `TF_DSV41_PROMPT_PROF` | 0 or 1 |
  | `TF_DSV41_PHASES` | 0 (off), 1 (wall phases), or sync (synchronized phases); unset or blank: off |
  | `TF_DSV41_PREPARED_WRITE` | 0 or 1 |
@@ -50,7 +50,7 @@ index b9a170a5a7..a895481341 100644
  | `TF_DSV41_ROUND_GRAPH` | 0, 1 or split and gate separated by comma or space |
 diff --git a/zig/src/families/deepseek_v41/admit_marks.zig b/zig/src/families/deepseek_v41/admit_marks.zig
 new file mode 100644
-index 0000000000..84da182a22
+index 00000000..84da182a
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/admit_marks.zig
 @@ -0,0 +1,158 @@
@@ -213,7 +213,7 @@ index 0000000000..84da182a22
 +    }
 +}
 diff --git a/zig/src/families/deepseek_v41/cuda_weights.zig b/zig/src/families/deepseek_v41/cuda_weights.zig
-index c1f191bea8..d0199cf126 100644
+index c1f191be..d0199cf1 100644
 --- a/zig/src/families/deepseek_v41/cuda_weights.zig
 +++ b/zig/src/families/deepseek_v41/cuda_weights.zig
 @@ -1,5 +1,6 @@
@@ -273,15 +273,15 @@ index c1f191bea8..d0199cf126 100644
 +    _ = marks;
  }
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index d74731de17..6d12283cef 100644
+index 43ea9844..fd926775 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
          try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
          counts[@backingInt(group(r))] += 1;
      };
--    try t.expectEqual([4]usize{ 132, 75, 45, 56 }, counts);
-+    try t.expectEqual([4]usize{ 132, 75, 45, 57 }, counts);
+-    try t.expectEqual([4]usize{ 136, 75, 45, 56 }, counts);
++    try t.expectEqual([4]usize{ 136, 75, 45, 57 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  
@@ -295,7 +295,7 @@ index d74731de17..6d12283cef 100644
      try check("TF_DSV41_PREPARED_READERS", "0", false);
      try check("TF_DSV41_PREPARED_READERS", "5", false);
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
-index 388f092946..def7dcf645 100644
+index 755a735a..b51858ff 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig
 +++ b/zig/src/platform/environment_dsv41_rules.zig
 @@ -5,6 +5,7 @@ const Rule = @import("environment.zig").Rule;

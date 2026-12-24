@@ -35,7 +35,7 @@ MEASURED on a GB10, both real matrices whole: the same bytes at 2 to 16 rows, 20
  create mode 100644 zig/tests/cuda/deepseek_v41/engram_bits.zig
 
 diff --git a/docs/environment.md b/docs/environment.md
-index 1a5e3aa8cb..7130a9038e 100644
+index 149a20ab..e5cefb80 100644
 --- a/docs/environment.md
 +++ b/docs/environment.md
 @@ -603,6 +603,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
@@ -48,7 +48,7 @@ index 1a5e3aa8cb..7130a9038e 100644
  | `TF_DSV41_GRAPH_BUCKET` | a whole count 1..4294967295 (default 2048); graph capture refuses blank and padded text, while draft pricing trims text and treats blank as unset |
 diff --git a/zig/kernels/cuda/deepseek_v41/engram_x8.cuh b/zig/kernels/cuda/deepseek_v41/engram_x8.cuh
 new file mode 100644
-index 0000000000..0f167388c8
+index 00000000..0f167388
 --- /dev/null
 +++ b/zig/kernels/cuda/deepseek_v41/engram_x8.cuh
 @@ -0,0 +1,180 @@
@@ -233,7 +233,7 @@ index 0000000000..0f167388c8
 +
 +}  // namespace dsv41_x8
 diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv.cu b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
-index c301fc4859..b07f53223a 100644
+index c301fc48..b07f5322 100644
 --- a/zig/kernels/cuda/deepseek_v41/router_gemv.cu
 +++ b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
 @@ -578,3 +578,4 @@ tf_dsv41_router_select_logits(const dsv41_rg::Args a) {
@@ -242,7 +242,7 @@ index c301fc4859..b07f53223a 100644
  #include "engram_fp8.cuh"
 +#include "engram_x8.cuh"
 diff --git a/zig/src/cuda/cublaslt.zig b/zig/src/cuda/cublaslt.zig
-index b61f51e555..5a4dcf4242 100644
+index b61f51e5..5a4dcf42 100644
 --- a/zig/src/cuda/cublaslt.zig
 +++ b/zig/src/cuda/cublaslt.zig
 @@ -292,6 +292,19 @@ pub const Gemm = struct {
@@ -266,7 +266,7 @@ index b61f51e555..5a4dcf4242 100644
      pub fn run(g: *const Gemm, alpha: f32, a: abi.DevicePtr, b: abi.DevicePtr, beta: f32, c: abi.DevicePtr, workspace: abi.DevicePtr, workspace_len: usize, stream: abi.Stream) Error!void {
          if (workspace_len < g.workspace_need) return error.Invalid;
 diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
-index 67c0399d58..41d9e5a008 100644
+index 84c29a6e..e1f04b69 100644
 --- a/zig/src/families/deepseek_v41/cuda_model.zig
 +++ b/zig/src/families/deepseek_v41/cuda_model.zig
 @@ -326,6 +326,7 @@ pub const Model = struct {
@@ -279,7 +279,7 @@ index 67c0399d58..41d9e5a008 100644
          try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
 diff --git a/zig/src/families/deepseek_v41/engram_x8.zig b/zig/src/families/deepseek_v41/engram_x8.zig
 new file mode 100644
-index 0000000000..4f90711c6e
+index 00000000..4f90711c
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/engram_x8.zig
 @@ -0,0 +1,135 @@
@@ -420,7 +420,7 @@ index 0000000000..4f90711c6e
 +}
 diff --git a/zig/src/families/deepseek_v41/engram_x8_load.zig b/zig/src/families/deepseek_v41/engram_x8_load.zig
 new file mode 100644
-index 0000000000..026446d6c6
+index 00000000..026446d6
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/engram_x8_load.zig
 @@ -0,0 +1,44 @@
@@ -469,20 +469,20 @@ index 0000000000..026446d6c6
 +    if (rank == 0) log.info("engram x8: +{d} MiB (TF_DSV41_ENGRAM_X8=1)", .{added >> 20});
 +}
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index 4182666e8d..0e60e03fe6 100644
+index 8c704471..af3ab29f 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
          try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
          counts[@backingInt(group(r))] += 1;
      };
--    try t.expectEqual([4]usize{ 132, 75, 45, 55 }, counts);
-+    try t.expectEqual([4]usize{ 133, 75, 45, 55 }, counts);
+-    try t.expectEqual([4]usize{ 135, 75, 45, 55 }, counts);
++    try t.expectEqual([4]usize{ 136, 75, 45, 55 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  
 diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
-index a3fa31bab9..53d64dfd4d 100644
+index a3fa31ba..53d64dfd 100644
 --- a/zig/src/families/deepseek_v41/kernels.zig
 +++ b/zig/src/families/deepseek_v41/kernels.zig
 @@ -11,6 +11,7 @@ pub const replay = @import("kernels_replay.zig");
@@ -514,7 +514,7 @@ index a3fa31bab9..53d64dfd4d 100644
      _ = @import("kernels_shapes.zig");
  }
 diff --git a/zig/src/families/deepseek_v41/plain_blas.zig b/zig/src/families/deepseek_v41/plain_blas.zig
-index 0c6597a3aa..5c8087e49f 100644
+index 0c6597a3..5c8087e4 100644
 --- a/zig/src/families/deepseek_v41/plain_blas.zig
 +++ b/zig/src/families/deepseek_v41/plain_blas.zig
 @@ -4,13 +4,14 @@
@@ -660,7 +660,7 @@ index 0c6597a3aa..5c8087e49f 100644
      }
  };
 diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
-index 5307accb91..7a76089b33 100644
+index 5307accb..7a76089b 100644
 --- a/zig/src/families/deepseek_v41/serve_engine.zig
 +++ b/zig/src/families/deepseek_v41/serve_engine.zig
 @@ -279,6 +279,7 @@ pub const Served = struct {
@@ -672,10 +672,10 @@ index 5307accb91..7a76089b33 100644
              "TF_TP_MAILBOX_MAX_KB",
              "TF_DSV41_INDEX_BUDGET_MIB",
 diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
-index 2ad4634129..610507b797 100644
+index 13987b8a..f40152f0 100644
 --- a/zig/src/families/deepseek_v41/serve_knobs.zig
 +++ b/zig/src/families/deepseek_v41/serve_knobs.zig
-@@ -140,6 +140,11 @@ pub fn engramWkvFp8(get: Get) !bool {
+@@ -145,6 +145,11 @@ pub fn engramWkvFp8(get: Get) !bool {
      return @import("sys").environment.value(bool, "TF_DSV41_ENGRAM_WKV_FP8", get("TF_DSV41_ENGRAM_WKV_FP8"), false);
  }
  
@@ -688,10 +688,10 @@ index 2ad4634129..610507b797 100644
  pub fn r1(get: Get) !bool {
      if (get("TF_DSV41_R1")) |v| return @import("sys").environment.value(bool, "TF_DSV41_R1", v, false);
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
-index cc6cb6424e..07d875d37c 100644
+index ddd59834..ca3c5481 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig
 +++ b/zig/src/platform/environment_dsv41_rules.zig
-@@ -40,6 +40,7 @@ pub const rules = [_]Rule{
+@@ -41,6 +41,7 @@ pub const rules = [_]Rule{
      .{ .name = "TF_DSV41_L2PF_ENGRAM_LATE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (defer L1/L14 .x prefetch until after engram.wkv GEMM)" },
      .{ .name = "TF_DSV41_ENGRAM_WKV_SHARD", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (shard engram.wkv output rows across TP ranks; default 1)" },
      .{ .name = "TF_DSV41_ENGRAM_WKV_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (opt-in: quantize engram.wkv to FP8 E4M3 + per-row FP32 scale on upload; default 0)" },
@@ -701,7 +701,7 @@ index cc6cb6424e..07d875d37c 100644
      .{ .name = "TF_DSV41_DRAFT_ALPHA_TAIL", .scope = .dsv41, .kind = .positive_real, .forms = "a positive finite tail (step>=1) proposal base-logit scale (default TF_DSV41_DRAFT_ALPHA)" },
 diff --git a/zig/tests/cuda/deepseek_v41/engram_bits.zig b/zig/tests/cuda/deepseek_v41/engram_bits.zig
 new file mode 100644
-index 0000000000..49006a059c
+index 00000000..49006a05
 --- /dev/null
 +++ b/zig/tests/cuda/deepseek_v41/engram_bits.zig
 @@ -0,0 +1,244 @@
@@ -950,7 +950,7 @@ index 0000000000..49006a059c
 +    }
 +}
 diff --git a/zig/tests/cuda/dsv41_main.zig b/zig/tests/cuda/dsv41_main.zig
-index 38e36daab9..e0967784c6 100644
+index 38e36daa..e0967784 100644
 --- a/zig/tests/cuda/dsv41_main.zig
 +++ b/zig/tests/cuda/dsv41_main.zig
 @@ -17,6 +17,7 @@ const x3gm3_bench = @import("deepseek_v41/x3gm3_bench.zig");
