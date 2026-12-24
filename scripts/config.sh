@@ -641,6 +641,7 @@ dsv41_engine_env() {
   [[ "$PF_MOE_BF16_Y" != "1" ]] || _out+=("TF_DSV41_PF_MOE_BF16_Y=1")
   [[ "$PF_ROUTER_TC" != "1" ]] || _out+=("TF_DSV41_PF_ROUTER_TC=1")
   [[ -z "${ENGRAM_WKV_FP8:-${TF_DSV41_ENGRAM_WKV_FP8:-}}" ]] || _out+=("TF_DSV41_ENGRAM_WKV_FP8=${ENGRAM_WKV_FP8:-$TF_DSV41_ENGRAM_WKV_FP8}")
+  [[ -z "${ENGRAM_X8:-${TF_DSV41_ENGRAM_X8:-}}" ]] || _out+=("TF_DSV41_ENGRAM_X8=${ENGRAM_X8:-$TF_DSV41_ENGRAM_X8}")
   [[ -z "${CUDA_FUSE_DEC:-${TF_DSV41_CUDA_FUSE_DEC:-}}" ]] || _out+=("TF_DSV41_CUDA_FUSE_DEC=${CUDA_FUSE_DEC:-$TF_DSV41_CUDA_FUSE_DEC}")
   (( CARVEOUT_MIB == 0 )) || _out+=("TF_CUDA_CARVEOUT=1" "TF_CUDA_CARVEOUT_MIB=$CARVEOUT_MIB")
   [[ -z "${DEPTH:-}" ]] || _out+=("TF_DSV41_DEPTH=$DEPTH")
